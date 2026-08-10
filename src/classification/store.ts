@@ -8,6 +8,7 @@
  */
 import type { Queryable } from '../db/driver';
 import { providerState, type ProviderState } from '../ai/config';
+import { periodElapsed } from '../ai/spend';
 import {
   contentHash,
   classificationVersion,
@@ -94,6 +95,50 @@ export async function saveClassificationSettings(
     ],
   );
   return merged;
+}
+
+/**
+ * Start a new spend period when the last one has elapsed (design D11).
+ *
+ * `spend_period_start` was written and read but never compared to now, so the bound was a lifetime
+ * bound: a workspace that reached it stayed paused with no path back. The same defect insights
+ * carried, fixed the same way and by the same shared rule.
+ */
+export async function rollSpendPeriod(
+  db: Queryable,
+  workspaceId: string,
+  now: Date = new Date(),
+): Promise<ClassificationSettings> {
+  const settings = await loadClassificationSettings(db, workspaceId);
+  if (!periodElapsed(settings.spendPeriodStart, now)) return settings;
+  return saveClassificationSettings(db, workspaceId, {
+    spendConsumedCents: 0,
+    spendPeriodStart: now,
+    pausedReason: null,
+  });
+}
+
+/**
+ * Charge the ledger for work the provider delivered (design D11).
+ *
+ * Classification carried the worse variant of the dispatch-time charge: it billed the full
+ * eligible-count estimate, so a pull request dropped while the chunk was being assembled was paid
+ * for anyway. An increment per delivered result cannot do that.
+ */
+export async function chargeClassificationSpend(
+  db: Queryable,
+  workspaceId: string,
+  cents: number,
+): Promise<void> {
+  if (cents <= 0) return;
+  await db.query(
+    `INSERT INTO workspace_classification_settings (workspace_id, spend_consumed_cents)
+     VALUES ($1, $2)
+     ON CONFLICT (workspace_id) DO UPDATE
+       SET spend_consumed_cents = workspace_classification_settings.spend_consumed_cents + $2,
+           updated_at = now()`,
+    [workspaceId, Math.round(cents)],
+  );
 }
 
 /**

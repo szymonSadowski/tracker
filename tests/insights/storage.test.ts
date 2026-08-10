@@ -296,6 +296,9 @@ describe('what an owner is shown', () => {
 
     expect(state.availability).toBe('unconfigured');
     expect(state.provider).toEqual({ state: 'unconfigured' });
-    expect(state).toMatchObject({ insighted: 0, failed: 0, pending: 1, version: insightVersion() });
+    // Pending counts runs in flight, not pull requests nobody has asked about. Under a
+    // request-driven trigger the backlog is not a queue (design D12).
+    expect(state).toMatchObject({ insighted: 0, failed: 0, pending: 0, version: insightVersion() });
+    expect(state.canRequest).toBe(false);
   });
 });

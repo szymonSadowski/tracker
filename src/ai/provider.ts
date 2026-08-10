@@ -33,17 +33,30 @@ export interface AiRequest {
   content: string;
 }
 
+/**
+ * What the provider says a request consumed. Absent where the provider reports nothing, which is
+ * a real state and not zero — the ledger falls back to its estimate there rather than recording a
+ * delivered result as free (design D11).
+ */
+export interface AiUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
 export interface AiSuccess {
   customId: string;
   status: 'ok';
   /** The parsed model output. Validating it against the feature's own set is the feature's job. */
   value: unknown;
+  usage?: AiUsage;
 }
 
 export interface AiFailure {
   customId: string;
   status: 'failed';
   reason: string;
+  /** A failure that reached the model still consumed tokens, and still costs. */
+  usage?: AiUsage;
 }
 
 export type AiOutcome = AiSuccess | AiFailure;

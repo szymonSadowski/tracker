@@ -392,7 +392,12 @@ describe('scheduling', () => {
     ).toBe(1);
   });
 
-  it('enqueues insights only for a workspace that turned them on, after classification', async () => {
+  /**
+   * The schedule never enqueues insight work, on or off (design D12, spec: pr-insights "Insights
+   * are generated on request, never swept"). Turning the feature on permits generation; a member
+   * asking for a pull request starts it.
+   */
+  it('never enqueues insights, whether or not the workspace has them turned on', async () => {
     const { workspaceId } = await scenario({ enabled: true });
     await schedule(workspaceId);
     expect(await countJobs(db(), { workspaceId, type: 'workspace.generate_insights' })).toBe(0);
@@ -400,17 +405,10 @@ describe('scheduling', () => {
     await saveInsightSettings(db(), workspaceId, { enabled: true });
     await schedule(workspaceId);
 
-    expect(await countJobs(db(), { workspaceId, type: 'workspace.generate_insights' })).toBe(1);
-    const { rows } = await db().query<{ type: string; priority: number }>(
-      `SELECT type, priority FROM jobs
-        WHERE type IN ('workspace.classify_pull_requests', 'workspace.generate_insights')
-        ORDER BY priority`,
-    );
-    // Insights run behind classification, which runs behind everything above it.
-    expect(rows.map((row) => row.type)).toEqual([
-      'workspace.classify_pull_requests',
-      'workspace.generate_insights',
-    ]);
+    expect(await countJobs(db(), { workspaceId, type: 'workspace.generate_insights' })).toBe(0);
+    expect(
+      await countJobs(db(), { workspaceId, type: 'workspace.classify_pull_requests' }),
+    ).toBe(1);
   });
 });
 

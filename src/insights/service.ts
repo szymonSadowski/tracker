@@ -1,17 +1,27 @@
 /**
- * The insight run (spec: pr-insights "Insight work is bounded and observable", design D8).
+ * The insight run (spec: pr-insights "Insight work is bounded and observable", design D8, D11,
+ * D12).
  *
- * One chunk per job: take up to `INSIGHT_BATCH_SIZE` eligible pull requests, read each one's
- * bounded diff, run them through the configured provider, write each result as it lands, and
- * re-enqueue while eligible work remains. Per-pull-request jobs would put 25× the row churn
- * through a queue whose priority ordering exists to keep this work behind ingestion.
+ * One chunk per job: take up to `INSIGHT_BATCH_SIZE` of the pull requests that were *asked about*,
+ * read each one's bounded diff, run them through the configured provider, write each result as it
+ * lands, and re-enqueue while requested work remains. Nothing enqueues this on a timer — a person
+ * asks, and a chunk carrying one item is the common case (design D12).
+ *
+ * Two rules from D11 hold this together, and both were learned the hard way:
+ *
+ * - **A dispatch claims what it dispatched.** The claim is written before the provider is called,
+ *   so nothing selects the same pull requests again while a batch is outstanding.
+ * - **Spend is charged when a result lands**, at reported usage where the provider gives it. A run
+ *   that never delivers costs the ledger nothing, because it produced nothing.
  *
  * The diffs read here exist only for the life of this call. They are handed to the provider and
  * dropped; nothing in this module writes one anywhere (design D7).
  */
+import { randomUUID } from 'node:crypto';
 import { startRun, collectRun } from '../ai/run';
 import type { AiOutcome, AiProvider, AiRequest } from '../ai/provider';
 import { interpretResult, type AiValidator } from '../ai/result';
+import { affordablePrefix, SpendMeter, usageCents } from '../ai/spend';
 import type { Database } from '../db/driver';
 import type { GitHubRestClient } from '../github/rest';
 import type { RateLimitTracker } from '../github/rate-limit';
@@ -22,9 +32,12 @@ import { readBoundedDiff, type BoundedDiff } from './diff';
 import { isComplexityScore, type InsightInput } from './model';
 import { INSIGHT_SCHEMA, INSTRUCTION_PREFIX, pullRequestContent } from './prompt';
 import {
+  chargeInsightSpend,
+  claimInsights,
   listEligible,
-  loadInsightSettings,
   recordInsight,
+  recordInsightForClaim,
+  rollSpendPeriod,
   saveInsightSettings,
 } from './store';
 
@@ -93,50 +106,79 @@ export interface InsightDeps {
   batchSize?: number;
 }
 
+export interface InsightOptions {
+  /**
+   * The pull requests someone asked about. Absent means every eligible one — which nothing on the
+   * schedule does any more, and which is left available for a deliberate bulk re-run after a
+   * revision bump (design D12).
+   */
+  pullRequestIds?: readonly string[];
+}
+
 export interface InsightOutcome {
   eligible: number;
   requested: number;
+  /** Pull requests this pass claimed and sent. Progress is measured by this, not by results. */
+  dispatched: number;
   insighted: number;
   failed: number;
+  /** Results that arrived for a pull request no longer in the database at all. */
+  dropped: number;
   /** The batch id on a provider that batches; null when the run completed in place. */
   batchId: string | null;
   /** Set when the run declined to start or stopped early; the reason is visible to owners. */
   pausedReason: string | null;
-  /** More eligible work remains and a follow-up job has been enqueued. */
+  /** More requested work remains and a follow-up job has been enqueued. */
   more: boolean;
 }
 
+export interface InsightTally {
+  insighted: number;
+  failed: number;
+  dropped: number;
+}
+
+/**
+ * Write one result and charge for it.
+ *
+ * Two things this deliberately does not do. It does not discard a result whose pull request is no
+ * longer in the eligible set: that result was paid for, and it is stored against the claim the
+ * dispatch left behind, or recorded as failed — never dropped on the floor (design D11). And it
+ * does not charge the estimate when the provider said what the work cost: the estimate seeds the
+ * gate, reported usage settles the ledger.
+ */
 function writer(
   database: Database,
   workspaceId: string,
   inputs: Map<string, InsightInput>,
   truncation: Map<string, boolean>,
-  tally: { insighted: number; failed: number },
+  tally: InsightTally,
+  meter: SpendMeter,
 ) {
   return async (outcome: AiOutcome) => {
-    const input = inputs.get(outcome.customId);
-    // The pull request changed or was corrected since the request was built; the stale result is
-    // dropped rather than written against content it no longer describes.
-    if (!input) return;
-
     const checked = interpretResult(outcome, validateInsight);
-    await database.transaction((tx) =>
-      recordInsight(
-        tx,
-        workspaceId,
-        input,
-        checked.status === 'ok'
-          ? {
-              status: 'insighted',
-              score: checked.value.score,
-              description: checked.value.description,
-              rationale: checked.value.rationale,
-              diffTruncated: truncation.get(outcome.customId) ?? false,
-            }
-          : { status: 'failed', reason: checked.reason },
-      ),
+    const result =
+      checked.status === 'ok'
+        ? ({
+            status: 'insighted',
+            score: checked.value.score,
+            description: checked.value.description,
+            rationale: checked.value.rationale,
+            diffTruncated: truncation.get(outcome.customId) ?? false,
+          } as const)
+        : ({ status: 'failed', reason: checked.reason } as const);
+
+    const input = inputs.get(outcome.customId);
+    const stored = await database.transaction((tx) =>
+      input
+        ? recordInsight(tx, workspaceId, input, result).then(() => true)
+        : recordInsightForClaim(tx, workspaceId, outcome.customId, result),
     );
-    if (checked.status === 'ok') tally.insighted++;
+
+    await meter.charge(usageCents(outcome.usage) ?? ESTIMATED_CENTS_PER_INSIGHT);
+
+    if (!stored) tally.dropped++;
+    else if (checked.status === 'ok') tally.insighted++;
     else tally.failed++;
   };
 }
@@ -152,38 +194,53 @@ export async function generateInsights(
   database: Database,
   workspaceId: string,
   deps: InsightDeps,
+  options: InsightOptions = {},
 ): Promise<InsightOutcome> {
   const idle: InsightOutcome = {
     eligible: 0,
     requested: 0,
+    dispatched: 0,
     insighted: 0,
     failed: 0,
+    dropped: 0,
     batchId: null,
     pausedReason: null,
     more: false,
   };
 
-  const settings = await loadInsightSettings(database, workspaceId);
+  // A new period starts before the gate reads the ledger, so a workspace paused by the previous
+  // period's bound is released by time rather than by someone noticing (spec: "A spend period
+  // elapses").
+  const settings = await rollSpendPeriod(database, workspaceId);
   if (!settings.enabled) {
     // Off means off: no diff is retrieved and no provider call is made for this workspace.
     return { ...idle, pausedReason: 'Insights are disabled' };
   }
 
   const batchSize = deps.batchSize ?? INSIGHT_BATCH_SIZE;
-  const eligible = await listEligible(database, workspaceId, { limit: batchSize });
-  if (eligible.length === 0) return idle;
+  const candidates = await listEligible(database, workspaceId, {
+    limit: batchSize,
+    pullRequestIds: options.pullRequestIds,
+  });
+  if (candidates.length === 0) return idle;
 
-  // The bound is checked before a single diff is fetched, so reaching it pauses the work rather
-  // than spending on it first (spec: "A spend bound is reached").
-  const estimate = eligible.length * ESTIMATED_CENTS_PER_INSIGHT;
-  const bound = settings.effectiveSpendBoundCents;
-  if (settings.spendConsumedCents + estimate > bound) {
-    const reason =
-      `Paused: generating insights for ${eligible.length} pull requests would exceed the ` +
-      `${bound}c spend bound (${settings.spendConsumedCents}c used)`;
-    await saveInsightSettings(database, workspaceId, { pausedReason: reason });
-    return { ...idle, eligible: eligible.length, pausedReason: reason };
+  /**
+   * The bound is checked before a single diff is fetched, so reaching it pauses the work rather
+   * than spending on it first (spec: "A spend bound is reached") — but it takes the affordable
+   * *prefix* rather than refusing the chunk. A workspace with 20 pull requests awaiting analysis
+   * and headroom for 12 should analyze 12, not zero (design D8 as amended).
+   */
+  const gate = affordablePrefix({
+    eligible: candidates.length,
+    estimateCentsPerItem: ESTIMATED_CENTS_PER_INSIGHT,
+    consumedCents: settings.spendConsumedCents,
+    boundCents: settings.effectiveSpendBoundCents,
+  });
+  if (gate.affordable === 0) {
+    await saveInsightSettings(database, workspaceId, { pausedReason: gate.pausedReason });
+    return { ...idle, eligible: candidates.length, pausedReason: gate.pausedReason };
   }
+  const eligible = candidates.slice(0, gate.affordable);
 
   const metricSettings = await loadMetricSettings(database, workspaceId);
   const requests: AiRequest[] = [];
@@ -223,10 +280,28 @@ export async function generateInsights(
   }
 
   if (requests.length === 0) {
-    return { ...idle, eligible: eligible.length, pausedReason };
+    return { ...idle, eligible: candidates.length, pausedReason };
   }
 
-  const tally = { insighted: 0, failed: 0 };
+  const tally: InsightTally = { insighted: 0, failed: 0, dropped: 0 };
+  const meter = new SpendMeter((cents) => chargeInsightSpend(database, workspaceId, cents));
+  const runId = randomUUID();
+
+  /**
+   * Claim before dispatch, in one transaction. Between a batch's submission and its collection the
+   * pull requests it covers are neither insighted nor eligible — without a claim they read as
+   * eligible, and the next pass re-fetches their diffs and submits them a second time (design
+   * D11). A claim this run then abandons is reclaimed after `INSIGHT_RUN_TTL`.
+   */
+  await database.transaction((tx) =>
+    claimInsights(
+      tx,
+      workspaceId,
+      runId,
+      requests.map((request) => inputs.get(request.customId)!),
+    ),
+  );
+
   const handle = await startRun(database, workspaceId, deps.provider, {
     feature: 'insights',
     task: {
@@ -238,42 +313,46 @@ export async function generateInsights(
       effort: 'medium',
     },
     requests,
-    onResult: writer(database, workspaceId, inputs, truncation, tally),
+    onResult: writer(database, workspaceId, inputs, truncation, tally, meter),
     priority: INSIGHT_JOB_PRIORITY,
   });
+  await meter.flush();
 
-  await saveInsightSettings(database, workspaceId, {
-    spendConsumedCents: settings.spendConsumedCents + requests.length * ESTIMATED_CENTS_PER_INSIGHT,
-    pausedReason,
-  });
+  await saveInsightSettings(database, workspaceId, { pausedReason });
 
-  // Only re-enqueue when this pass actually made progress; otherwise a chunk that fails for every
-  // item would loop the queue forever.
-  const more = pausedReason === null && tally.insighted > 0 && eligible.length === batchSize;
+  /**
+   * Progress is what this pass *dispatched*, not what it received. Requiring a delivered result is
+   * a condition the batch path can never satisfy — `startRun` returns before a batch has produced
+   * anything — so a chunk could never enqueue its successor and a requested set larger than one
+   * chunk simply stopped after the first (design D11).
+   */
+  const more = pausedReason === null && requests.length === batchSize;
   if (more) {
     await enqueue(database, {
       workspaceId,
       type: 'workspace.generate_insights',
-      payload: {},
-      dedupeKey: `insights:${workspaceId}`,
+      payload: options.pullRequestIds ? { pullRequestIds: [...options.pullRequestIds] } : {},
+      // Keyed on the run, not the workspace: a key this job already holds would collapse the
+      // successor into the job enqueueing it, which is the one collapse that must not happen.
+      dedupeKey: `insights:${workspaceId}:run:${runId}`,
       priority: INSIGHT_JOB_PRIORITY,
     });
   }
 
   return {
-    eligible: eligible.length,
+    eligible: candidates.length,
     requested: requests.length,
+    dispatched: requests.length,
     insighted: tally.insighted,
     failed: tally.failed,
+    dropped: tally.dropped,
     batchId: handle.state === 'submitted' ? handle.runId : null,
     pausedReason,
     more,
   };
 }
 
-export interface CollectInsightsOutcome {
-  insighted: number;
-  failed: number;
+export interface CollectInsightsOutcome extends InsightTally {
   pending: boolean;
 }
 
@@ -281,8 +360,12 @@ export interface CollectInsightsOutcome {
  * Ingest a finished insight batch. Only reached on a provider that batches — a synchronous run
  * has written everything by the time it returns.
  *
- * The truncation flags of the submitting run are gone by now, so a batch-collected insight is
- * recorded without one. That is the honest reading: this process did not see the diff.
+ * This is where a batch path's spend is actually charged: the submitting pass claimed the pull
+ * requests and paid nothing, and the ledger moves here, per delivered result (design D11).
+ *
+ * The submitting run's inputs are gone by now, so results are written against the claims it left
+ * behind. The truncation flags are gone with them, and a batch-collected insight is recorded
+ * without one — the honest reading, since this process did not see the diff.
  */
 export async function collectInsights(
   database: Database,
@@ -290,19 +373,15 @@ export async function collectInsights(
   batchId: string,
   deps: Pick<InsightDeps, 'provider'>,
 ): Promise<CollectInsightsOutcome> {
-  const inputs = new Map(
-    (await listEligible(database, workspaceId, { limit: INSIGHT_BATCH_SIZE * 4 })).map((input) => [
-      input.pullRequestId,
-      input,
-    ]),
-  );
-  const tally = { insighted: 0, failed: 0 };
+  const tally: InsightTally = { insighted: 0, failed: 0, dropped: 0 };
+  const meter = new SpendMeter((cents) => chargeInsightSpend(database, workspaceId, cents));
 
   const { pending } = await collectRun(database, workspaceId, deps.provider, batchId, {
     feature: 'insights',
-    onResult: writer(database, workspaceId, inputs, new Map(), tally),
+    onResult: writer(database, workspaceId, new Map(), new Map(), tally, meter),
     priority: INSIGHT_JOB_PRIORITY,
   });
+  await meter.flush();
 
   return { ...tally, pending };
 }

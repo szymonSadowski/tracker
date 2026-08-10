@@ -19,6 +19,30 @@ derived ratio.
 - **THEN** classification is fulfilled item by item within its configured bounds
 - **AND** each result is stored in the same shape as a batch-produced result
 
+### Requirement: Classification spend is bounded by the shared spend gate
+
+The system SHALL bound classification spend through the same mechanism that bounds insight spend, so
+that both features account for spend identically. Recorded spend SHALL reflect work the provider
+delivered rather than work dispatched to it, SHALL cover the affordable part of a batch rather than
+refusing all of it, and SHALL reset when a spend period elapses.
+
+#### Scenario: Part of a classification batch is affordable
+
+- **WHEN** the remaining spend bound covers some but not all of the pull requests awaiting
+  classification
+- **THEN** the affordable ones are classified and the remainder stay eligible
+
+#### Scenario: Classification is dispatched but not yet delivered
+
+- **WHEN** classification has been dispatched to the provider and no result has yet been returned
+- **THEN** those pull requests are not dispatched again
+- **AND** recorded spend does not yet include them
+
+#### Scenario: Fewer requests are built than were eligible
+
+- **WHEN** some eligible pull requests are dropped while assembling a classification batch
+- **THEN** recorded spend covers only the requests actually sent
+
 ## MODIFIED Requirements
 
 ### Requirement: Classification failures degrade to absence, never to a default

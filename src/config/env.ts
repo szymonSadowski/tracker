@@ -26,6 +26,15 @@ function integer(name: string, fallback: number): number {
   return parsed;
 }
 
+/** For values a whole number cannot express — provider prices, which are cents per million. */
+function decimal(name: string, fallback: number): number {
+  const value = optional(name);
+  if (value === undefined) return fallback;
+  const parsed = Number.parseFloat(value);
+  if (Number.isNaN(parsed)) throw new Error(`Environment variable ${name} must be a number`);
+  return parsed;
+}
+
 /**
  * A GitHub App private key may be supplied PEM-encoded directly or base64-encoded, because a
  * multi-line PEM is awkward to carry through most secret stores.
@@ -127,6 +136,25 @@ export interface AiConfig {
    * high rather than to zero: zero means no spend is permitted at all.
    */
   insightSpendBoundCents: number;
+  /**
+   * How long a spend period lasts. Without it the bound is a *lifetime* bound: a workspace that
+   * reached it stayed paused forever, because `spend_period_start` was written and read but never
+   * compared to now (design D11).
+   */
+  spendPeriodDays: number;
+  /**
+   * What the provider charges, in cents per million tokens. Zero — the default — means the price
+   * is not known here, and recorded spend falls back to the per-item estimate. It is left unset
+   * rather than guessed: a made-up price in the ledger is worse than an admitted estimate.
+   */
+  inputCentsPerMillionTokens: number;
+  outputCentsPerMillionTokens: number;
+  /**
+   * How many insight requests one member may make per hour. Insight generation is triggered by a
+   * person now (design D12), so this is what stops one member looping the control to drain the
+   * workspace's period bound.
+   */
+  insightRequestsPerMemberPerHour: number;
 }
 
 export interface AppConfig {
@@ -205,6 +233,10 @@ export function aiDefaults(): AiConfig {
     maxConcurrency: integer('AI_MAX_CONCURRENCY', 4),
     maxRetries: integer('AI_MAX_RETRIES', 3),
     insightSpendBoundCents: integer('AI_INSIGHT_SPEND_BOUND_CENTS', 500),
+    spendPeriodDays: integer('AI_SPEND_PERIOD_DAYS', 30),
+    inputCentsPerMillionTokens: decimal('AI_INPUT_CENTS_PER_MTOK', 0),
+    outputCentsPerMillionTokens: decimal('AI_OUTPUT_CENTS_PER_MTOK', 0),
+    insightRequestsPerMemberPerHour: integer('AI_INSIGHT_REQUESTS_PER_MEMBER_PER_HOUR', 20),
   };
 }
 

@@ -46,10 +46,16 @@ export interface JobPayloads {
   /** Ingest a finished classification batch; re-enqueues itself while the batch is running. */
   'workspace.collect_classifications': { batchId: string };
   /**
-   * Generate insights for one chunk of eligible pull requests, re-enqueueing while work remains
-   * (design D8). Diffs are fetched inside the job and never persisted (design D7).
+   * Generate insights for one chunk of the pull requests someone asked about, re-enqueueing while
+   * requested work remains (design D8). Diffs are fetched inside the job and never persisted
+   * (design D7).
+   *
+   * `pullRequestIds` is what a member's request names; nothing enqueues this on a timer any more
+   * (design D12). Absent means every eligible pull request, which is left for a deliberate bulk
+   * re-run after a revision bump. `requestedBy` is carried so the per-member rate limit can be
+   * measured against the queue itself rather than against a table invented for it.
    */
-  'workspace.generate_insights': Record<string, never>;
+  'workspace.generate_insights': { pullRequestIds?: string[]; requestedBy?: string };
   /** Ingest a finished insight batch; only reached on a provider that batches. */
   'workspace.collect_insights': { batchId: string };
   'installation.reconcile_repositories': { installationId: string };

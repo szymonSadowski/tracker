@@ -197,11 +197,26 @@ metric and surface is unaffected.
 ### Insights (optional, off by default)
 
 ```
-  workspace.generate_insights ──▶ 25 eligible PRs
+  member clicks AI Analyze ──▶ server action ──▶ enqueue ──▶ return  (no model in the request path)
+                                                    │           row reads "pending"
+                                                    ▼
+  workspace.generate_insights ──▶ the requested PRs, up to a chunk of 25
+                                    ├── claim each as `pending` (run id + dispatched_at)
                                     ├── GitHub REST /pulls/{n}/files ──▶ bounded diff
                                     └── startRun ──▶ configured provider ──▶ pr_insights
-                                  re-enqueues while eligible work remains
+                                  re-enqueues while requested work remains
 ```
+
+**Insights are requested, never swept.** Nothing enqueues this job on a timer. The workspace
+setting is a permission gate — *insights are allowed here* — not a start button: with it on, still
+nothing is generated until a member uses the `AI Analyze` control on a pull request in the list.
+Sweeping the backlog made the spend bound a backlog budget and spent on hundreds of pull requests
+nobody would read to produce a glance value for the handful someone would.
+
+Any member who can read the repository may ask, bounded four ways: the target must be a pull
+request they can already read (so no caller-supplied text can reach the provider), the spend gate
+refuses rather than enqueues, the in-flight claim collapses repeat clicks to one run, and a
+per-member hourly rate limit stops one person draining the period bound.
 
 A complexity score (1–5), a derived band (1–2 low, 3 medium, 4–5 high), a one-sentence description
 of what the change does, and a short rationale. The band is computed on write and never returned by
@@ -217,6 +232,18 @@ view.
 
 Staleness is decided without fetching a diff: the content hash covers the classification fields
 plus the pull request's commit oids, which change if and only if the diff does.
+
+**Dispatch is not completion.** `startRun` returns having *submitted* on a batch provider and
+having *finished* on a synchronous one, and two rules keep the accounting honest across both. A
+dispatch writes a `pending` claim in the same transaction, so eligibility excludes work already in
+flight and a batch is never submitted twice; a claim older than `INSIGHT_RUN_TTL` is reclaimed, so a
+batch that never returns cannot strand its pull requests. And spend is charged **when a result is
+written**, at the usage the provider reports where it reports it, falling back to the per-item
+estimate where it does not — the estimate seeds the gate, reported usage settles the ledger. A run
+that delivers nothing costs nothing. The gate itself is `src/ai/spend.ts`, shared with
+classification: it takes the affordable *prefix* of the work and pauses only when that prefix is
+empty, so a workspace with headroom for twelve of twenty analyzes twelve rather than none. A spend
+period elapsing resets consumption and releases a workspace the previous bound paused.
 
 An insight is a glance, not a review. The instruction block forbids correctness, quality, security,
 and risk claims, line references, and suggestions; the output schema has no field such a claim
@@ -280,7 +307,8 @@ linking into the filtered pull request list.
 /w/[workspaceId]/pulls             pull request list (drill-through target)
 /w/[workspaceId]/teams             team membership
 /w/[workspaceId]/settings          sync now, history sync, metric + AI settings (provider state,
-                                   insight enable + spend bound, both features' counts)
+                                   insight enable (a permission gate, not a start button),
+                                   spend bound and consumption, both features' counts)
 ```
 
 ---
@@ -305,7 +333,8 @@ Claimed by `ORDER BY priority ASC, run_after ASC, created_at ASC` — lower numb
 So a member waiting on a button outranks everything, analysis of what just arrived comes next,
 and backfilling the past never delays either. Classification and then insights run last by
 construction; insight diff fetching also pauses below `RATE_LIMIT_SAFETY_THRESHOLD`, so it can
-never consume the API budget ingestion needs.
+never consume the API budget ingestion needs. Insight jobs exist only because a member asked for
+one, so this row of the table is empty on a workspace nobody has clicked in.
 
 Failure handling distinguishes two kinds. A `RetryableError` backs off and retries to
 `max_attempts`. A `PermanentError` fails the job outright. Credentials GitHub rejects are neither

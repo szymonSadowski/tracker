@@ -291,6 +291,12 @@ export interface PullRequestListItem {
   diffTruncated: boolean;
   complexityCorrected: boolean;
   insightFailureReason: string | null;
+  /**
+   * `pending` when a run has been dispatched and no result has landed yet. Null when nothing has
+   * ever been asked for this pull request — which under a request-driven trigger is the ordinary
+   * case, not a queue that is behind (design D12).
+   */
+  insightStatus: string | null;
 }
 
 /**
@@ -364,6 +370,7 @@ export async function listPullRequests(
     diff_truncated: boolean | null;
     complexity_corrected: boolean | null;
     insight_failure_reason: string | null;
+    insight_status: string | null;
   }>(
     `SELECT pr.id, pr.number, pr.title, pr.url, pr.state,
             r.full_name AS repository_full_name,
@@ -373,7 +380,7 @@ export async function listPullRequests(
             a.additions, a.deletions, a.files_changed, a.size_bucket,
             i.complexity_score, i.complexity_band, i.description, i.score_rationale,
             i.diff_truncated, i.human_corrected AS complexity_corrected,
-            i.failure_reason AS insight_failure_reason
+            i.failure_reason AS insight_failure_reason, i.status AS insight_status
        FROM pr_analysis a
        JOIN pull_requests pr ON pr.id = a.pull_request_id
        JOIN repositories r ON r.id = a.repository_id
@@ -410,6 +417,7 @@ export async function listPullRequests(
     diffTruncated: row.diff_truncated ?? false,
     complexityCorrected: row.complexity_corrected ?? false,
     insightFailureReason: row.insight_failure_reason,
+    insightStatus: row.insight_status,
   }));
 }
 

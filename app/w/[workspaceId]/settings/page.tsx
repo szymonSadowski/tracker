@@ -21,7 +21,7 @@ const AVAILABILITY_COPY: Record<string, string> = {
   unconfigured: 'No model provider is configured for this deployment',
   misconfigured: 'The model provider is configured incorrectly',
   unavailable: 'Configured and on, but the provider is not responding',
-  running: 'Running',
+  running: 'On',
 };
 
 /**
@@ -71,15 +71,15 @@ export default async function SettingsPage({
     insightSettings,
     classificationSettings,
   ] = await Promise.all([
-      installationForWorkspace(db(), workspaceId),
-      listRepositories(db(), workspaceId),
-      syncStatus(db(), workspaceId),
-      listMembers(db(), workspaceId),
-      classificationState(db(), workspaceId),
-      insightState(db(), workspaceId),
-      loadInsightSettings(db(), workspaceId),
-      loadClassificationSettings(db(), workspaceId),
-    ]);
+    installationForWorkspace(db(), workspaceId),
+    listRepositories(db(), workspaceId),
+    syncStatus(db(), workspaceId),
+    listMembers(db(), workspaceId),
+    classificationState(db(), workspaceId),
+    insightState(db(), workspaceId),
+    loadInsightSettings(db(), workspaceId),
+    loadClassificationSettings(db(), workspaceId),
+  ]);
   const config = loadConfig();
   // Named so an owner knows where diffs would go. Never a credential — only the endpoint, and only
   // to an owner on a server-rendered page (design D10).
@@ -235,7 +235,11 @@ export default async function SettingsPage({
         </p>
 
         <FeatureToggle
-          action={toggleClassificationAction.bind(null, workspaceId, !classificationSettings.enabled)}
+          action={toggleClassificationAction.bind(
+            null,
+            workspaceId,
+            !classificationSettings.enabled,
+          )}
           enabled={classificationSettings.enabled}
           label="Classification"
         />
@@ -243,14 +247,25 @@ export default async function SettingsPage({
         <h3>Insights</h3>
         <p className="muted">
           {AVAILABILITY_COPY[insights.availability]} · revision {insights.version} ·{' '}
-          {insights.insighted} with an insight, {insights.pending} pending, {insights.failed}{' '}
+          {insights.insighted} with an insight, {insights.pending} in flight, {insights.failed}{' '}
           failed, {insights.corrected} corrected by hand, {insights.truncated} formed from a partial
           view
           {insights.pausedReason ? ` · ${insights.pausedReason}` : ''}
         </p>
         <p className="muted">
           Spend so far this period: {insights.enabled ? insightSettings.spendConsumedCents : 0}c of
-          a {insightSettings.effectiveSpendBoundCents}c bound, set for this deployment.
+          a {insightSettings.effectiveSpendBoundCents}c bound, set for this deployment. Spend is
+          counted when a result arrives, at what the provider reports where it reports it, so work
+          dispatched and never delivered costs nothing.
+        </p>
+        {/*
+          Turning insights on permits generation; it does not start it (design D12). Saying so here
+          is what stops an owner reading a flat consumption figure as a broken feature.
+        */}
+        <p className="muted">
+          Turning insights on permits analysis in this workspace — it does not start any. Nothing is
+          generated until a member uses the <strong>AI Analyze</strong> control on a pull request in
+          the list, so spend follows attention rather than backlog size.
         </p>
 
         {/*
@@ -264,9 +279,9 @@ export default async function SettingsPage({
                 insights.provider.state === 'configured' ? ` at ${providerEndpoint}` : ''
               })`
             : 'the configured model provider'}
-          . Diffs are bounded — excluded paths are omitted, and there are per-file and per-pull-request
-          size limits — and are never stored by this application. Classification is unaffected and
-          continues to send no file contents.
+          . Diffs are bounded — excluded paths are omitted, and there are per-file and
+          per-pull-request size limits — and are never stored by this application. Classification is
+          unaffected and continues to send no file contents.
         </p>
 
         <FeatureToggle
