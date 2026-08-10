@@ -7,11 +7,15 @@ import {
   parseBucketWindow,
   periodOfDays,
   type MetricScope,
+  type PullRequestListItem,
 } from '@/analysis/aggregate';
 import { listTeams, listRoster } from '@/teams/store';
+import { insightState } from '@/insights/store';
+import { COMPLEXITY_BANDS } from '@/insights/model';
 import { syncStatus } from '@/repositories/store';
 import { CoverageNotice, PeriodSelector } from '@/ui/components';
 import { SyncRepositoryButton } from './sync-repository';
+import { overrideComplexityAction } from '../settings/actions';
 import {
   formatDate,
   formatDuration,
@@ -19,6 +23,93 @@ import {
   parsePeriodDays,
   UNAVAILABLE,
 } from '@/ui/format';
+
+/**
+ * One row's complexity (design D9, spec: analytics-dashboard).
+ *
+ * A native `<details>`, so the expansion ships no client JavaScript, makes no request, and
+ * certainly triggers no model call — the page is a server component and stays one (design D1,
+ * D10). Everything shown here is a stored value.
+ */
+function ComplexityCell({
+  pullRequest,
+  pending,
+  workspaceId,
+  isOwner,
+}: {
+  pullRequest: PullRequestListItem;
+  pending: boolean;
+  workspaceId: string;
+  isOwner: boolean;
+}) {
+  const override = isOwner ? (
+    // A plain form posting a score to a server action, which re-checks owner access itself. The
+    // control being rendered is not the authorization (design D10).
+    <form
+      className="complexity-override"
+      action={overrideComplexityAction.bind(null, workspaceId)}
+    >
+      <input type="hidden" name="pullRequestId" value={pullRequest.id} />
+      <label>
+        Set complexity
+        <select name="score" defaultValue={String(pullRequest.complexityScore ?? 3)}>
+          {[1, 2, 3, 4, 5].map((score) => (
+            <option key={score} value={score}>
+              {score}
+            </option>
+          ))}
+        </select>
+      </label>
+      <button type="submit">Save</button>
+    </form>
+  ) : null;
+
+  if (pullRequest.complexityBand === null) {
+    // *Pending* and *unavailable* are different claims: one says an insight is coming, the other
+    // says none is (spec: "An entry is awaiting its insight").
+    return pending ? (
+      <span className="muted">Pending</span>
+    ) : (
+      <details className="complexity">
+        <summary>{UNAVAILABLE}</summary>
+        <div className="complexity-detail">
+          <p className="muted">
+            No insight is available for this pull request
+            {pullRequest.insightFailureReason ? `: ${pullRequest.insightFailureReason}` : '.'}
+          </p>
+          {override}
+        </div>
+      </details>
+    );
+  }
+
+  return (
+    <details className="complexity">
+      <summary>
+        <span className={`chip band-${pullRequest.complexityBand}`}>
+          {pullRequest.complexityBand}
+        </span>{' '}
+        <span className="complexity-line">{pullRequest.description}</span>
+      </summary>
+      <div className="complexity-detail">
+        <p>{pullRequest.description}</p>
+        <p className="muted">
+          Complexity {pullRequest.complexityScore} of 5
+          {pullRequest.complexityCorrected ? ' — set by a workspace owner' : ''}
+        </p>
+        {pullRequest.scoreRationale ? <p className="muted">{pullRequest.scoreRationale}</p> : null}
+        {pullRequest.diffTruncated ? (
+          <p className="muted">
+            Formed from part of the change: some files or content were omitted by size limits or
+            excluded paths.
+          </p>
+        ) : null}
+        <p className="muted">A generated summary of the change, not review feedback.</p>
+        {override}
+      </div>
+    </details>
+  );
+}
 
 /**
  * The pull requests behind the metrics, filterable by repository, author, team, and state. Opened
@@ -39,6 +130,8 @@ export default async function PullRequestsPage({
     from?: string;
     to?: string;
     workType?: string;
+    /** A complexity band, from the distribution chart or the filter row. */
+    complexity?: string;
   }>;
 }) {
   const { workspaceId } = await params;
@@ -70,9 +163,13 @@ export default async function PullRequestsPage({
     teamId: query.team ?? null,
     contributorId: query.author,
   };
-  // None of these four depends on another, so they go together rather than one after another
-  // (design.md D2).
-  const [status, teams, roster, pullRequests] = await Promise.all([
+  const complexity = COMPLEXITY_BANDS.includes(query.complexity as never)
+    ? query.complexity
+    : undefined;
+  // None of these depends on another, so they go together rather than one after another
+  // (design.md D2). `insightState` is a read of stored counts and configuration — opening this
+  // page never triggers generation (spec: ai-provider "All AI work is asynchronous").
+  const [status, teams, roster, pullRequests, insights] = await Promise.all([
     syncStatus(db(), workspaceId),
     listTeams(scope),
     listRoster(scope),
@@ -80,8 +177,17 @@ export default async function PullRequestsPage({
       merged: state === 'merged',
       state,
       workType: query.workType,
+      complexity,
     }),
+    insightState(db(), workspaceId),
   ]);
+
+  /**
+   * The three states a row's complexity can be in are not the same thing and are not shown the
+   * same way: *pending* means an insight is coming, *unavailable* means none will come until
+   * something changes, and a band means there is one.
+   */
+  const insightsRunning = insights.availability === 'running';
 
   const link = (overrides: Record<string, string | undefined>) => {
     const next = new URLSearchParams({
@@ -90,6 +196,7 @@ export default async function PullRequestsPage({
       ...(query.repository ? { repository: query.repository } : {}),
       ...(query.author ? { author: query.author } : {}),
       ...(state !== 'merged' ? { state } : {}),
+      ...(complexity ? { complexity } : {}),
     });
     for (const [key, value] of Object.entries(overrides)) {
       if (value === undefined) next.delete(key);
@@ -104,7 +211,8 @@ export default async function PullRequestsPage({
       <p className="muted">
         {pullRequests.length} pull request{pullRequests.length === 1 ? '' : 's'}
         {query.team ? ` for ${teams.find((team) => team.id === query.team)?.name ?? 'team'}` : ''}
-        {query.workType ? ` classified as ${query.workType.replace('_', ' ')}` : ''}{' '}
+        {query.workType ? ` classified as ${query.workType.replace('_', ' ')}` : ''}
+        {complexity ? ` of ${complexity} complexity` : ''}{' '}
         {bucket ? `in ${bucket.label}` : `in the last ${days} days`}
       </p>
 
@@ -190,6 +298,42 @@ export default async function PullRequestsPage({
         ))}
       </div>
 
+      <div className="period">
+        <span className="muted">Complexity:</span>
+        <Link
+          className={complexity ? 'chip' : 'chip chip-active'}
+          href={link({ complexity: undefined })}
+        >
+          all
+        </Link>
+        {COMPLEXITY_BANDS.map((band) => (
+          <Link
+            key={band}
+            className={complexity === band ? 'chip chip-active' : 'chip'}
+            href={link({ complexity: band })}
+          >
+            {band}
+          </Link>
+        ))}
+      </div>
+
+      {/*
+        Which of the three reasons applies is the useful part: an owner can act on "not
+        configured" and on "turned off", and can only wait on "unavailable" (spec:
+        analytics-dashboard "Insights are unavailable for the workspace").
+      */}
+      {insightsRunning ? null : (
+        <p className="notice">
+          {insights.availability === 'unconfigured'
+            ? 'Complexity is unavailable: this deployment has no model provider configured. Every other column and filter is unaffected.'
+            : insights.availability === 'misconfigured'
+              ? 'Complexity is unavailable: the model provider is configured incorrectly. Every other column and filter is unaffected.'
+              : insights.availability === 'off'
+                ? 'Complexity is unavailable: insights are turned off for this workspace. A workspace owner can turn them on in settings.'
+                : 'Complexity is unavailable: the model provider is not responding. Insights will resume on a later run.'}
+        </p>
+      )}
+
       {pullRequests.length === 0 ? (
         <p className="notice">No pull requests match these filters in this period.</p>
       ) : (
@@ -203,6 +347,7 @@ export default async function PullRequestsPage({
               <th>Cycle time</th>
               <th>To first review</th>
               <th>Size</th>
+              <th>Complexity</th>
             </tr>
           </thead>
           <tbody>
@@ -241,6 +386,14 @@ export default async function PullRequestsPage({
                       +{pullRequest.additions}/−{pullRequest.deletions ?? 0}
                     </span>
                   ) : null}
+                </td>
+                <td className={pullRequest.complexityBand === null ? 'absent' : undefined}>
+                  <ComplexityCell
+                    pullRequest={pullRequest}
+                    pending={insightsRunning}
+                    workspaceId={workspaceId}
+                    isOwner={access.role === 'owner'}
+                  />
                 </td>
               </tr>
             ))}

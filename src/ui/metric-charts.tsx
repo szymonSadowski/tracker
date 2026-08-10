@@ -21,6 +21,7 @@ import {
 import { formatCount, formatDuration, formatNumber, UNAVAILABLE } from './format';
 import type { BenchmarkAssignment } from '../analysis/benchmarks';
 import type {
+  ComplexityBucket,
   ContributorThroughput,
   Histogram,
   MergeEventSeries,
@@ -35,7 +36,7 @@ const formatLines = (value: number | null): string =>
   value === null ? UNAVAILABLE : `${value.toLocaleString('en-GB')} lines`;
 
 /** The bucket's slice of the pull request list, so a point on a chart leads to its pull requests. */
-function bucketHref(base: string, bucket: MetricBucket): string {
+function bucketHref(base: string, bucket: Pick<MetricBucket, 'start' | 'end'>): string {
   return `${base}${base.includes('?') ? '&' : '?'}from=${bucket.start.toISOString()}&to=${bucket.end.toISOString()}`;
 }
 
@@ -479,6 +480,93 @@ export function WorkMixView({
         }
       />
     </>
+  );
+}
+
+/**
+ * Complexity distribution over time (spec: analytics-dashboard "Complexity is presented as a
+ * distribution over time", design D9).
+ *
+ * The churn composition shape, reused: a stacked share-over-time chart whose bands are ordered
+ * low → high, whose segments carry the same distinct encodings the legend does, and whose
+ * segments drill through to exactly the pull requests behind them.
+ *
+ * A bucket with no insights has an absent distribution, not zeros. Passing `null` through is what
+ * makes that difference visible — a stack of zeros reads as "no complex work this week", which is
+ * a claim the data does not support.
+ */
+export function ComplexityView({
+  buckets,
+  availability,
+  drillThrough,
+  settingsHref,
+}: {
+  buckets: readonly ComplexityBucket[];
+  availability: 'off' | 'unconfigured' | 'misconfigured' | 'unavailable' | 'running';
+  drillThrough?: string;
+  settingsHref?: string;
+}) {
+  if (availability !== 'running') {
+    return (
+      <div className="chart">
+        <p className="chart-title">Complexity</p>
+        <p className="muted">
+          {availability === 'unconfigured'
+            ? 'No model provider is configured for this deployment, so complexity is unavailable.'
+            : availability === 'misconfigured'
+              ? 'The model provider is configured incorrectly, so complexity is unavailable.'
+              : availability === 'off'
+                ? 'Insights are off for this workspace, so complexity is unavailable.'
+                : 'The model provider is not responding, so complexity is unavailable.'}{' '}
+          Every other metric on this page is unaffected.{' '}
+          {availability === 'off' && settingsHref ? (
+            <a href={settingsHref}>Turn insights on in settings</a>
+          ) : null}
+        </p>
+      </div>
+    );
+  }
+
+  const point = (bucket: ComplexityBucket, band: string): ChartPoint => ({
+    label: bucket.label,
+    // Absent, not zero, when the bucket has nothing insighted.
+    value: bucket.shares === null ? null : (bucket.shares[band] ?? 0),
+    href: drillThrough
+      ? `${bucketHref(drillThrough, bucket)}&complexity=${band}`
+      : undefined,
+  });
+
+  // Ordered low → high from the axis upwards, so the stack reads in the order the bands do.
+  const series: ChartSeries[] = ['high', 'medium', 'low'].map((band) => ({
+    name: `${band[0]!.toUpperCase()}${band.slice(1)}`,
+    points: buckets.map((bucket) => point(bucket, band)),
+  }));
+
+  const withoutInsight = buckets.reduce((sum, bucket) => sum + bucket.withoutInsight, 0);
+  const insighted = buckets.reduce((sum, bucket) => sum + bucket.insighted, 0);
+
+  return (
+    <StackedBarChart
+      title="Complexity (share)"
+      description="Merged pull requests by complexity band per bucket, as judged from the change's contents."
+      series={series}
+      format={formatShare}
+      max={1}
+      note={
+        <>
+          Over {insighted} pull request(s) with an insight.{' '}
+          {withoutInsight > 0 ? (
+            // The distribution is computed over the insighted subset, with the size of what it
+            // excludes stated (spec: "Part of a bucket has no insight").
+            <>
+              {withoutInsight} pull request(s) in this period have no insight and are excluded from
+              the shares.
+            </>
+          ) : null}{' '}
+          A generated summary of each change, not review feedback.
+        </>
+      }
+    />
   );
 }
 

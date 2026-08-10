@@ -93,6 +93,30 @@ export interface JobsConfig {
   drainReserveMs: number;
 }
 
+/**
+ * The model provider every AI feature runs through (design D4).
+ *
+ * `provider` unset is the *unconfigured* state, not an error: AI features report themselves as
+ * unconfigured and every deterministic surface is untouched. Configuration that is set but
+ * incoherent is a named failure — see `resolveProvider` in `src/ai/resolve.ts`.
+ *
+ * No variable here is prefixed `NEXT_PUBLIC_`, so none can be inlined into client JavaScript
+ * (design D10).
+ */
+export interface AiConfig {
+  provider: string | undefined;
+  baseUrl: string | undefined;
+  apiKey: string | undefined;
+  model: string | undefined;
+  /** Per-feature overrides; fall back to `model`. */
+  classificationModel: string | undefined;
+  insightsModel: string | undefined;
+  /** Bounds on the synchronous path. The batch path is bounded by the provider itself. */
+  requestTimeoutMs: number;
+  maxConcurrency: number;
+  maxRetries: number;
+}
+
 export interface AppConfig {
   databaseUrl: string;
   /** Optional direct (unpooled) connection used by job execution only (design D5). */
@@ -101,6 +125,7 @@ export interface AppConfig {
   sync: SyncConfig;
   auth: AuthConfig;
   jobs: JobsConfig;
+  ai: AiConfig;
 }
 
 let cached: AppConfig | undefined;
@@ -136,6 +161,7 @@ export function loadConfig(): AppConfig {
       baseUrl: optional('APP_BASE_URL') ?? 'http://localhost:3000',
     },
     jobs: jobDefaults(),
+    ai: aiDefaults(),
   };
   return cached;
 }
@@ -146,6 +172,26 @@ export function jobDefaults(): JobsConfig {
     drainSecret: optional('JOBS_DRAIN_SECRET') ?? optional('CRON_SECRET'),
     drainBudgetMs: integer('JOBS_DRAIN_BUDGET_MS', 60_000),
     drainReserveMs: integer('JOBS_DRAIN_RESERVE_MS', 30_000),
+  };
+}
+
+/**
+ * AI settings without requiring GitHub secrets — used by provider resolution and tests.
+ *
+ * Nothing is `required()`: an absent provider is a state of the product, so reading this on a
+ * deployment with no AI configuration must not throw (design D4).
+ */
+export function aiDefaults(): AiConfig {
+  return {
+    provider: optional('AI_PROVIDER'),
+    baseUrl: optional('AI_BASE_URL'),
+    apiKey: optional('AI_API_KEY'),
+    model: optional('AI_MODEL'),
+    classificationModel: optional('AI_CLASSIFICATION_MODEL'),
+    insightsModel: optional('AI_INSIGHTS_MODEL'),
+    requestTimeoutMs: integer('AI_REQUEST_TIMEOUT_MS', 60_000),
+    maxConcurrency: integer('AI_MAX_CONCURRENCY', 4),
+    maxRetries: integer('AI_MAX_RETRIES', 3),
   };
 }
 

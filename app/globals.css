@@ -12,6 +12,11 @@
   --brand-to: #37806a;
   --warn: #8a5a12;
   --warn-bg: #fdf6e7;
+  /* Complexity bands, ordered low → high. Each is paired with a distinct border style so the
+     ordering reads without colour (spec: analytics-dashboard). */
+  --band-low: #4a6b7c;
+  --band-medium: #8a5a12;
+  --band-high: #8a2f2f;
   --radius: 10px;
 }
 
@@ -687,4 +692,55 @@ td.absent {
     animation: none;
     background: var(--border);
   }
+}
+
+/* complexity ------------------------------------------------------------- */
+
+/*
+ * The band chip carries a pattern as well as a hue, so the distinction survives a viewer who does
+ * not see colour (spec: analytics-dashboard "readable without relying on colour alone").
+ */
+.band-low {
+  border-color: var(--band-low);
+  color: var(--band-low);
+}
+
+.band-medium {
+  border-color: var(--band-medium);
+  color: var(--band-medium);
+  border-style: dashed;
+}
+
+.band-high {
+  border-color: var(--band-high);
+  color: var(--band-high);
+  border-style: double;
+  border-width: 3px;
+  font-weight: 600;
+}
+
+/* The truncated one-line description on a list row. */
+.complexity-line {
+  display: inline-block;
+  max-width: 22rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  font-size: 0.85rem;
+}
+
+.complexity summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.complexity-detail {
+  margin-top: 0.4rem;
+  font-size: 0.85rem;
+  max-width: 32rem;
+}
+
+.complexity-detail p {
+  margin: 0 0 0.3rem;
 }

@@ -19,7 +19,7 @@ each other only through the `jobs` table.
 | Process | Command | Responsibility |
 | --- | --- | --- |
 | **web** | `npm run start` | Next.js App Router — dashboard, settings, OAuth callback, GitHub App setup callback, on-demand sync endpoints |
-| **worker** | `npm run worker` | claims and executes queued jobs: ingestion, analysis, classification, recompute |
+| **worker** | `npm run worker` | claims and executes queued jobs: ingestion, analysis, classification, insights, recompute |
 | **scheduler** | `npm run scheduler` | ticks once a minute and enqueues due periodic work; never executes it |
 
 Both the worker and the scheduler are safe to run in multiple copies. Jobs are claimed with
@@ -81,6 +81,7 @@ GitHub again.
   ┌────────────────────────────────────────────────────────────────────┐
   │ DERIVED    pr_analysis   — one row per pull request                │
   │            pr_classifications — LLM work type, versioned           │
+  │            pr_insights — LLM complexity + description, versioned   │
   └───────────────────────────┬────────────────────────────────────────┘
                               │  computed on read (no cache)
                               ▼
@@ -151,23 +152,80 @@ and PR size.
 An uncomputable metric is stored as absent, never as zero. A pull request with no file data is
 missing from churn aggregates rather than counted as zero churn.
 
+### The AI seam (`src/ai/`)
+
+Both AI features run through one provider, chosen by configuration rather than by code. Nothing
+above `src/ai/` names a vendor, and nothing above it knows whether the configured provider batches.
+
+```
+  feature  ──▶  startRun(task, requests, onResult)
+                     │
+                     ├── batch provider  ──▶ submit + enqueue collect job ──▶ results land later
+                     └── sync provider   ──▶ HTTP per item at AI_MAX_CONCURRENCY, onResult per item
+```
+
+`AI_PROVIDER` unset is the **unconfigured** state: features report themselves unconfigured, no
+request is attempted, and no job fails. `AI_PROVIDER` set but incoherent throws at startup naming
+the variable. See `.env.example` for the full set and for what each feature transmits.
+
+Every model call happens inside a queued job. No page render, server action, or API route ever
+waits on a model, and no AI-derived surface triggers generation — they render stored rows only.
+`src/ai/provider.ts` and `src/ai/resolve.ts` carry `import 'server-only'`, so an accidental import
+from a client component is a build failure rather than a leaked key. `src/ai/anthropic.ts` is the
+only module that imports `@anthropic-ai/sdk`; the OpenAI-compatible adapter is a `fetch` call.
+
+`src/ai/config.ts` is deliberately SDK-free — the settings surface reads provider state from it,
+and each feature's version constant folds in the resolved model id, so changing the model makes
+stored rows stale rather than mixing two models' output under one label.
+
 ### Classification (optional)
 
 ```
-  workspace.classify_pull_requests ──▶ Anthropic Message Batches (claude-opus-5)
-                                              │  (hours)
-  workspace.collect_classifications ◀─────────┘  re-enqueues itself until the batch ends
+  workspace.classify_pull_requests ──▶ startRun ──▶ configured provider
+  workspace.collect_classifications ◀───────────────┘  (batch providers only)
 ```
 
 Content-hashed and version-gated, so an unchanged pull request at the current revision costs
-nothing on a re-run. Spend bounds are checked *before* a batch is enqueued; exceeding one pauses
-the run with a reason visible to owners rather than failing. Runs at the lowest job priority.
+nothing on a re-run. Spend bounds are checked *before* any request is made; exceeding one pauses
+the run with a reason visible to owners rather than failing. Runs at priority 200.
 
-Owners can override a work type by hand; overrides survive bulk re-runs.
+Payload: titles, descriptions, commit messages, changed paths, and line counts. **No file
+contents.** Owners can override a work type by hand; overrides survive bulk re-runs. With the
+provider unreachable, pull requests stay unclassified and eligible for a later run — every other
+metric and surface is unaffected.
 
-`src/classification/provider.ts` is the only module that imports `@anthropic-ai/sdk`. A lint rule
-keeps it out of `app/` and `src/analysis/`. With the provider unreachable, pull requests stay
-unclassified and eligible for a later run — every other metric and surface is unaffected.
+### Insights (optional, off by default)
+
+```
+  workspace.generate_insights ──▶ 25 eligible PRs
+                                    ├── GitHub REST /pulls/{n}/files ──▶ bounded diff
+                                    └── startRun ──▶ configured provider ──▶ pr_insights
+                                  re-enqueues while eligible work remains
+```
+
+A complexity score (1–5), a derived band (1–2 low, 3 medium, 4–5 high), a one-sentence description
+of what the change does, and a short rationale. The band is computed on write and never returned by
+the model — asking for both invites a result that says `4` and `low`.
+
+**This is the one feature that sends source code anywhere.** Complexity is judged from the diff,
+not from line counts: a 900-line generated migration is trivial and a 30-line lock-ordering change
+is not. The diff is fetched at generation time, bounded (workspace churn exclusions, 50 files,
+16 KB per file, 128 KB total), handed to the provider, and discarded. **No patch text is written to
+the database** — `src/insights/diff.ts` returns a string and nothing persists it. When a bound
+drops content, `diff_truncated` is set and the surface says the score was formed from a partial
+view.
+
+Staleness is decided without fetching a diff: the content hash covers the classification fields
+plus the pull request's commit oids, which change if and only if the diff does.
+
+An insight is a glance, not a review. The instruction block forbids correctness, quality, security,
+and risk claims, line references, and suggestions; the output schema has no field such a claim
+could occupy; and a test asserts it against a deliberately buggy fixture.
+
+`pr_insights` is a sibling of `pr_classifications`, not an extension of it, joined to
+`pull_requests` by key in one direction. Every read is a `LEFT JOIN` producing NULL. Dropping the
+table leaves every deterministic metric and every classification ratio intact — verified directly
+rather than assumed.
 
 ### Aggregation and rendering
 
@@ -201,7 +259,9 @@ linking into the filtered pull request list.
 | `src/installations/` | GitHub App installation lifecycle, repository reconciliation |
 | `src/ingest/` | backfill, history, incremental, file fill-in, commits, normalizer, reprocess |
 | `src/analysis/` | metrics, churn, benchmarks, aggregation, series, settings |
-| `src/classification/` | prompt, provider, model, store, run orchestration |
+| `src/ai/` | provider selection, run orchestration, both adapters, result interpretation, hashing |
+| `src/classification/` | prompt, task definition, model, store, run orchestration |
+| `src/insights/` | prompt, model, bounded diff reader, store, run orchestration |
 | `src/jobs/` | queue, one-job execution, the drain operation, scheduler, handler registry, entrypoints |
 | `src/repositories/`, `src/teams/`, `src/workspaces/`, `src/auth/` | stores and access control |
 | `src/ui/` | server-rendered components, charts, formatting |
@@ -219,7 +279,8 @@ linking into the filtered pull request list.
 /w/[workspaceId]/people/[id]       one contributor's own values
 /w/[workspaceId]/pulls             pull request list (drill-through target)
 /w/[workspaceId]/teams             team membership
-/w/[workspaceId]/settings          sync now, history sync, metric + classification settings
+/w/[workspaceId]/settings          sync now, history sync, metric + AI settings (provider state,
+                                   insight enable + spend bound, both features' counts)
 ```
 
 ---
@@ -239,9 +300,12 @@ Claimed by `ORDER BY priority ASC, run_after ASC, created_at ASC` — lower numb
 | 120 | `repository.commit_sync` |
 | 150 | `repository.file_fill_in` |
 | 200 | `workspace.classify_pull_requests`, `workspace.collect_classifications` |
+| 210 | `workspace.generate_insights`, `workspace.collect_insights` |
 
 So a member waiting on a button outranks everything, analysis of what just arrived comes next,
-and backfilling the past never delays either. Classification runs last by construction.
+and backfilling the past never delays either. Classification and then insights run last by
+construction; insight diff fetching also pauses below `RATE_LIMIT_SAFETY_THRESHOLD`, so it can
+never consume the API budget ingestion needs.
 
 Failure handling distinguishes two kinds. A `RetryableError` backs off and retries to
 `max_attempts`. A `PermanentError` fails the job outright. Credentials GitHub rejects are neither

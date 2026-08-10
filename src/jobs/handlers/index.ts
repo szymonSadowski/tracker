@@ -3,8 +3,13 @@ import { analyzePullRequest, recomputeAnalysis } from '../../analysis/service';
 import {
   collectClassificationBatch,
   startClassificationBatch,
+  CLASSIFICATION_JOB_PRIORITY,
 } from '../../classification/service';
-import { AnthropicClassificationProvider } from '../../classification/provider';
+import { loadClassificationSettings } from '../../classification/store';
+import { resolveProvider } from '../../ai/resolve';
+import { collectInsights, generateInsights, INSIGHT_JOB_PRIORITY } from '../../insights/service';
+import { loadInsightSettings } from '../../insights/store';
+import { enqueue } from '../queue';
 import { gitHubContextForWorkspace, tokenProvider } from '../../github/context';
 import { GitHubAuthError } from '../../github/http';
 import { runBackfill } from '../../ingest/backfill';
@@ -142,7 +147,38 @@ export const handlers: HandlerRegistry = {
       windowDays: syncDefaults().backfillWindowDays,
     });
     const fillIns = await enqueueWorkspaceFileFillIn(ctx.db, ctx.workspaceId);
-    ctx.log('workspace syncs enqueued', { enqueued, commitSyncs, fillIns });
+    /**
+     * Both AI features ride the same schedule, behind everything above and in their own order:
+     * classification (200), then insights (210). Each is enqueued only for a workspace that turned
+     * it on — off means no provider call at all, and for insights no diff is retrieved either
+     * (design D7). The dedupe key collapses a backlog into one pending job per workspace, so a
+     * schedule that fires while the previous run is still working adds nothing.
+     */
+    const classifications = (await loadClassificationSettings(ctx.db, ctx.workspaceId)).enabled
+      ? await enqueue(ctx.db, {
+          workspaceId: ctx.workspaceId,
+          type: 'workspace.classify_pull_requests',
+          payload: {},
+          dedupeKey: `classification:${ctx.workspaceId}`,
+          priority: CLASSIFICATION_JOB_PRIORITY,
+        })
+      : undefined;
+    const insights = (await loadInsightSettings(ctx.db, ctx.workspaceId)).enabled
+      ? await enqueue(ctx.db, {
+          workspaceId: ctx.workspaceId,
+          type: 'workspace.generate_insights',
+          payload: {},
+          dedupeKey: `insights:${ctx.workspaceId}`,
+          priority: INSIGHT_JOB_PRIORITY,
+        })
+      : undefined;
+    ctx.log('workspace syncs enqueued', {
+      enqueued,
+      commitSyncs,
+      fillIns,
+      classifications: classifications ? 1 : 0,
+      insights: insights ? 1 : 0,
+    });
   },
 
   'repository.reprocess': async (ctx) => {
@@ -173,22 +209,52 @@ export const handlers: HandlerRegistry = {
    * Classification runs at the lowest priority in the queue and never blocks anything. A provider
    * that is unreachable leaves the pull requests unclassified and eligible for a later run — the
    * job fails, the queue retries it, and no deterministic metric is affected either way.
+   *
+   * No provider configured is a different thing entirely: a normal early return with a reason, so
+   * an unconfigured deployment produces no failing jobs and no retry churn (design D4).
    */
   'workspace.classify_pull_requests': async (ctx) => {
-    const outcome = await startClassificationBatch(ctx.db, ctx.workspaceId, {
-      provider: new AnthropicClassificationProvider(),
-    });
-    ctx.log('classification batch', { ...outcome });
+    const provider = resolveProvider('classification');
+    if (!provider) return ctx.log('classification skipped', { reason: 'unconfigured' });
+    const outcome = await startClassificationBatch(ctx.db, ctx.workspaceId, { provider });
+    ctx.log('classification run', { ...outcome, provider: provider.name, model: provider.model });
   },
 
   'workspace.collect_classifications': async (ctx) => {
-    const outcome = await collectClassificationBatch(
-      ctx.db,
-      ctx.workspaceId,
-      ctx.payload.batchId,
-      { provider: new AnthropicClassificationProvider() },
-    );
+    const provider = resolveProvider('classification');
+    if (!provider) return ctx.log('classification collect skipped', { reason: 'unconfigured' });
+    const outcome = await collectClassificationBatch(ctx.db, ctx.workspaceId, ctx.payload.batchId, {
+      provider,
+    });
     ctx.log('classifications collected', { ...outcome, batchId: ctx.payload.batchId });
+  },
+
+  /**
+   * Insight generation runs below classification, which runs below ingestion. It is the only job
+   * that sends source code anywhere, so every gate above it — the workspace switch, the spend
+   * bound, the rate limit threshold — is checked before a diff is fetched (design D7, D8).
+   */
+  'workspace.generate_insights': async (ctx) => {
+    const provider = resolveProvider('insights');
+    if (!provider) return ctx.log('insights skipped', { reason: 'unconfigured' });
+    await withInstallationHealth(ctx, async () => {
+      const github = await gitHubContextForWorkspace(ctx.db, ctx.workspaceId);
+      const outcome = await generateInsights(ctx.db, ctx.workspaceId, {
+        provider,
+        rest: github.rest,
+        rateLimit: github.rateLimit,
+      });
+      ctx.log('insight run', { ...outcome, provider: provider.name, model: provider.model });
+    });
+  },
+
+  'workspace.collect_insights': async (ctx) => {
+    const provider = resolveProvider('insights');
+    if (!provider) return ctx.log('insight collect skipped', { reason: 'unconfigured' });
+    const outcome = await collectInsights(ctx.db, ctx.workspaceId, ctx.payload.batchId, {
+      provider,
+    });
+    ctx.log('insights collected', { ...outcome, batchId: ctx.payload.batchId });
   },
 
   'installation.reconcile_repositories': async (ctx) => {

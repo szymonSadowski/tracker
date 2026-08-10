@@ -1,0 +1,564 @@
+/**
+ * The provider seam (spec: ai-provider).
+ *
+ * What is under test is the boundary itself: that provider choice is configuration, that an
+ * absent provider is a state rather than a failure, that both transports produce the same shape,
+ * and that nothing above the seam can tell which one ran.
+ */
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { databaseFixture } from '../helpers/db';
+import { seedWorkspace } from '../helpers/factories';
+import type { AiConfig } from '../../src/config/env';
+import {
+  AiConfigurationError,
+  DEFAULT_ANTHROPIC_MODEL,
+  providerState,
+  resolveModel,
+} from '../../src/ai/config';
+import { resolveProvider } from '../../src/ai/resolve';
+import { OpenAiCompatibleProvider } from '../../src/ai/openai-compatible';
+import { AnthropicProvider } from '../../src/ai/anthropic';
+import { startRun, collectRun } from '../../src/ai/run';
+import { interpretResult, parseJsonOutput } from '../../src/ai/result';
+import { contentDigest } from '../../src/ai/hash';
+import type { AiOutcome, AiRequest, AiTask, BatchAiProvider } from '../../src/ai/provider';
+import { countJobs } from '../../src/jobs/queue';
+
+const db = databaseFixture();
+
+const BOUNDS = { requestTimeoutMs: 50, maxConcurrency: 2, maxRetries: 3 };
+
+const TASK: AiTask = {
+  instructionPrefix: 'Answer with a colour.',
+  schema: { type: 'object', properties: { colour: { type: 'string' } }, required: ['colour'] },
+  schemaName: 'colour',
+  maxTokens: 64,
+  model: 'test-model',
+  effort: 'low',
+};
+
+function config(overrides: Partial<AiConfig> = {}): AiConfig {
+  return {
+    provider: undefined,
+    baseUrl: undefined,
+    apiKey: undefined,
+    model: undefined,
+    classificationModel: undefined,
+    insightsModel: undefined,
+    requestTimeoutMs: 60_000,
+    maxConcurrency: 4,
+    maxRetries: 3,
+    ...overrides,
+  };
+}
+
+/** A gateway that answers from a script and records exactly what it was sent. */
+function stubGateway(
+  reply: (body: Record<string, unknown>, call: number) => {
+    status?: number;
+    body?: string;
+    content?: unknown;
+    hang?: boolean;
+  },
+) {
+  const sent: Record<string, unknown>[] = [];
+  let calls = 0;
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    sent.push(body);
+    const scripted = reply(body, ++calls);
+    if (scripted.hang) {
+      // Never resolves on its own; the adapter's AbortSignal is what ends it.
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'TimeoutError';
+          reject(error);
+        });
+      });
+    }
+    const payload =
+      scripted.body ??
+      JSON.stringify({ choices: [{ message: { content: JSON.stringify(scripted.content) } }] });
+    return new Response(payload, { status: scripted.status ?? 200 });
+  }) as unknown as typeof fetch;
+  return { fetchImpl, sent, urlHeaders: () => sent };
+}
+
+async function collectOutcomes(
+  provider: OpenAiCompatibleProvider,
+  requests: readonly AiRequest[],
+): Promise<AiOutcome[]> {
+  const outcomes: AiOutcome[] = [];
+  await provider.run(TASK, requests, async (outcome) => {
+    outcomes.push(outcome);
+  });
+  return outcomes;
+}
+
+describe('provider resolution', () => {
+  it('returns null when no provider is configured, without throwing', () => {
+    expect(resolveProvider('classification', config())).toBeNull();
+    expect(providerState('classification', config())).toEqual({ state: 'unconfigured' });
+  });
+
+  it('builds an OpenAI-compatible provider from an endpoint, credential, and model', () => {
+    const provider = resolveProvider(
+      'classification',
+      config({ provider: 'openai-compatible', baseUrl: 'https://llm.internal/v1', apiKey: 'k', model: 'm' }),
+    );
+
+    expect(provider).toBeInstanceOf(OpenAiCompatibleProvider);
+    expect(provider!.kind).toBe('sync');
+    expect(provider!.model).toBe('m');
+  });
+
+  it('builds an Anthropic provider, defaulting the model when none is configured', () => {
+    const provider = resolveProvider('classification', config({ provider: 'anthropic', apiKey: 'k' }));
+
+    expect(provider).toBeInstanceOf(AnthropicProvider);
+    expect(provider!.kind).toBe('batch');
+    expect(provider!.model).toBe(DEFAULT_ANTHROPIC_MODEL);
+  });
+
+  it('lets one feature override the model while the other keeps the default', () => {
+    const settings = config({
+      provider: 'openai-compatible',
+      baseUrl: 'https://llm.internal/v1',
+      apiKey: 'k',
+      model: 'default-model',
+      insightsModel: 'big-model',
+    });
+
+    expect(resolveModel('classification', settings)).toBe('default-model');
+    expect(resolveModel('insights', settings)).toBe('big-model');
+  });
+
+  it('names the offending value when the provider identity is unknown', () => {
+    const settings = config({ provider: 'mystery', apiKey: 'k', model: 'm' });
+
+    expect(() => resolveProvider('classification', settings)).toThrow(AiConfigurationError);
+    expect(() => resolveProvider('classification', settings)).toThrow(/AI_PROVIDER/);
+    expect(providerState('classification', settings).state).toBe('misconfigured');
+  });
+
+  it('refuses configuration that is set but cannot work', () => {
+    expect(() => resolveProvider('classification', config({ provider: 'anthropic' }))).toThrow(
+      /AI_API_KEY/,
+    );
+    expect(() =>
+      resolveProvider('classification', config({ provider: 'openai-compatible', apiKey: 'k', model: 'm' })),
+    ).toThrow(/AI_BASE_URL/);
+  });
+});
+
+describe('the OpenAI-compatible adapter', () => {
+  it('maps a task onto a strict json_schema chat completion', async () => {
+    const gateway = stubGateway(() => ({ content: { colour: 'blue' } }));
+    const provider = new OpenAiCompatibleProvider('test-model', {
+      baseUrl: 'https://llm.internal/v1/',
+      apiKey: 'secret-key',
+      bounds: BOUNDS,
+      fetchImpl: gateway.fetchImpl,
+    });
+
+    const outcomes = await collectOutcomes(provider, [{ customId: 'a', content: 'the change' }]);
+
+    expect(outcomes).toEqual([{ customId: 'a', status: 'ok', value: { colour: 'blue' } }]);
+    expect(gateway.sent[0]).toMatchObject({
+      model: 'test-model',
+      max_tokens: 64,
+      response_format: {
+        type: 'json_schema',
+        json_schema: { name: 'colour', schema: TASK.schema, strict: true },
+      },
+      messages: [
+        { role: 'system', content: 'Answer with a colour.' },
+        { role: 'user', content: 'the change' },
+      ],
+    });
+  });
+
+  it('falls back to json_object, carrying the schema in the instructions', async () => {
+    const gateway = stubGateway((_body, call) =>
+      call === 1
+        ? { status: 400, body: 'response_format json_schema is not supported' }
+        : { content: { colour: 'green' } },
+    );
+    const provider = new OpenAiCompatibleProvider('test-model', {
+      baseUrl: 'https://llm.internal/v1',
+      apiKey: 'k',
+      bounds: BOUNDS,
+      fetchImpl: gateway.fetchImpl,
+    });
+
+    const outcomes = await collectOutcomes(provider, [{ customId: 'a', content: 'x' }]);
+
+    expect(outcomes[0]!.status).toBe('ok');
+    expect(provider.responseFormat).toBe('json_object');
+    expect(gateway.sent[1]!.response_format).toEqual({ type: 'json_object' });
+    // Validation is unchanged; the schema simply moves into the prefix.
+    const system = (gateway.sent[1]!.messages as { content: string }[])[0]!.content;
+    expect(system).toContain('Answer with a colour.');
+    expect(system).toContain('"colour"');
+  });
+
+  it('retries a transient status within its bounds and then gives up per item', async () => {
+    const gateway = stubGateway((_body, call) =>
+      call < 3 ? { status: 503, body: 'upstream busy' } : { content: { colour: 'red' } },
+    );
+    const provider = new OpenAiCompatibleProvider('test-model', {
+      baseUrl: 'https://llm.internal/v1',
+      apiKey: 'k',
+      bounds: BOUNDS,
+      fetchImpl: gateway.fetchImpl,
+    });
+
+    expect((await collectOutcomes(provider, [{ customId: 'a', content: 'x' }]))[0]!.status).toBe('ok');
+
+    const alwaysDown = stubGateway(() => ({ status: 503, body: 'upstream busy' }));
+    const failing = new OpenAiCompatibleProvider('test-model', {
+      baseUrl: 'https://llm.internal/v1',
+      apiKey: 'k',
+      bounds: BOUNDS,
+      fetchImpl: alwaysDown.fetchImpl,
+    });
+    const outcome = (await collectOutcomes(failing, [{ customId: 'a', content: 'x' }]))[0]!;
+
+    expect(outcome.status).toBe('failed');
+    expect(alwaysDown.sent).toHaveLength(BOUNDS.maxRetries);
+  });
+
+  it('records a timeout as a per-item failure, leaving the item for a later run', async () => {
+    const gateway = stubGateway(() => ({ hang: true }));
+    const provider = new OpenAiCompatibleProvider('test-model', {
+      baseUrl: 'https://llm.internal/v1',
+      apiKey: 'k',
+      bounds: { ...BOUNDS, maxRetries: 1 },
+      fetchImpl: gateway.fetchImpl,
+    });
+
+    const outcome = (await collectOutcomes(provider, [{ customId: 'a', content: 'x' }]))[0]!;
+
+    expect(outcome).toMatchObject({ customId: 'a', status: 'failed' });
+    expect(outcome.status === 'failed' && outcome.reason).toMatch(/did not respond within 50ms/);
+  });
+
+  it('treats a non-conforming response as a failure rather than coercing it', async () => {
+    const gateway = stubGateway(() => ({
+      body: JSON.stringify({ choices: [{ message: { content: 'not json at all' } }] }),
+    }));
+    const provider = new OpenAiCompatibleProvider('test-model', {
+      baseUrl: 'https://llm.internal/v1',
+      apiKey: 'k',
+      bounds: BOUNDS,
+      fetchImpl: gateway.fetchImpl,
+    });
+
+    const outcome = (await collectOutcomes(provider, [{ customId: 'a', content: 'x' }]))[0]!;
+
+    expect(outcome).toEqual({
+      customId: 'a',
+      status: 'failed',
+      reason: 'Model output was not valid JSON',
+    });
+  });
+
+  it('never puts the credential in a failure reason', async () => {
+    const gateway = stubGateway(() => ({ status: 401, body: 'bad key: secret-key' }));
+    const provider = new OpenAiCompatibleProvider('test-model', {
+      baseUrl: 'https://llm.internal/v1',
+      apiKey: 'secret-key',
+      bounds: BOUNDS,
+      fetchImpl: gateway.fetchImpl,
+    });
+
+    const outcome = (await collectOutcomes(provider, [{ customId: 'a', content: 'x' }]))[0]!;
+
+    expect(outcome.status).toBe('failed');
+    // The reason is built from the status, never from the body or the configuration.
+    expect(JSON.stringify(outcome)).not.toContain('secret-key');
+  });
+
+  it('holds no more than the configured number of requests in flight', async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const fetchImpl = (async () => {
+      peak = Math.max(peak, ++inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight--;
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '{"colour":"blue"}' } }] }),
+      );
+    }) as unknown as typeof fetch;
+    const provider = new OpenAiCompatibleProvider('test-model', {
+      baseUrl: 'https://llm.internal/v1',
+      apiKey: 'k',
+      bounds: { ...BOUNDS, maxConcurrency: 2 },
+      fetchImpl,
+    });
+
+    const requests = Array.from({ length: 8 }, (_v, index) => ({
+      customId: `pr-${index}`,
+      content: 'x',
+    }));
+    const outcomes = await collectOutcomes(provider, requests);
+
+    expect(outcomes).toHaveLength(8);
+    expect(peak).toBeLessThanOrEqual(2);
+  });
+});
+
+describe('the Anthropic adapter', () => {
+  it('maps a task onto a batch request with a cached instruction block', async () => {
+    const created: unknown[] = [];
+    const client = {
+      messages: {
+        batches: {
+          create: async (body: unknown) => {
+            created.push(body);
+            return { id: 'batch_1' };
+          },
+          retrieve: async () => ({ processing_status: 'ended' }),
+          results: async () => [
+            {
+              custom_id: 'a',
+              result: { type: 'succeeded', message: { content: [{ type: 'text', text: '{"colour":"blue"}' }] } },
+            },
+            { custom_id: 'b', result: { type: 'errored' } },
+          ],
+        },
+      },
+    };
+    const provider = new AnthropicProvider('test-model', { client: client as never });
+
+    const { batchId } = await provider.submit(TASK, [{ customId: 'a', content: 'the change' }]);
+
+    expect(batchId).toBe('batch_1');
+    expect(created[0]).toMatchObject({
+      requests: [
+        {
+          custom_id: 'a',
+          params: {
+            model: 'test-model',
+            max_tokens: 64,
+            system: [
+              { type: 'text', text: 'Answer with a colour.', cache_control: { type: 'ephemeral' } },
+            ],
+            output_config: { effort: 'low', format: { type: 'json_schema', schema: TASK.schema } },
+            messages: [{ role: 'user', content: 'the change' }],
+          },
+        },
+      ],
+    });
+
+    expect(await provider.ended('batch_1')).toBe(true);
+    expect(await provider.results('batch_1')).toEqual([
+      { customId: 'a', status: 'ok', value: { colour: 'blue' } },
+      { customId: 'b', status: 'failed', reason: 'Batch request errored' },
+    ]);
+  });
+});
+
+describe('starting a run', () => {
+  /** A batch provider that records submissions and can be told when its batch has ended. */
+  class FakeBatchProvider implements BatchAiProvider {
+    readonly kind = 'batch' as const;
+    readonly name = 'fake-batch';
+    readonly model = 'test-model';
+    submitted: AiRequest[][] = [];
+    hasEnded = false;
+    constructor(private readonly answers: AiOutcome[] = []) {}
+    async submit(_task: AiTask, requests: readonly AiRequest[]) {
+      this.submitted.push([...requests]);
+      return { batchId: 'batch_1' };
+    }
+    async ended() {
+      return this.hasEnded;
+    }
+    async results() {
+      return this.answers;
+    }
+  }
+
+  it('returns on a batch provider before any result exists, leaving a collect job behind', async () => {
+    const workspace = await seedWorkspace(db());
+    const provider = new FakeBatchProvider();
+    const seen: AiOutcome[] = [];
+
+    const handle = await startRun(db(), workspace.id, provider, {
+      feature: 'classification',
+      task: TASK,
+      requests: [{ customId: 'a', content: 'x' }],
+      onResult: async (outcome) => void seen.push(outcome),
+      priority: 200,
+    });
+
+    expect(handle).toMatchObject({ runId: 'batch_1', state: 'submitted', delivered: 0 });
+    expect(seen).toEqual([]);
+    expect(
+      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.collect_classifications' }),
+    ).toBe(1);
+  });
+
+  it('re-enqueues the collect job while the batch is still running', async () => {
+    const workspace = await seedWorkspace(db());
+    const provider = new FakeBatchProvider();
+
+    const pendingRun = await collectRun(db(), workspace.id, provider, 'batch_1', {
+      feature: 'classification',
+      onResult: async () => {},
+      priority: 200,
+    });
+
+    expect(pendingRun).toEqual({ delivered: 0, pending: true });
+  });
+
+  it('delivers every result on a sync provider before returning', async () => {
+    const workspace = await seedWorkspace(db());
+    const gateway = stubGateway(() => ({ content: { colour: 'blue' } }));
+    const provider = new OpenAiCompatibleProvider('test-model', {
+      baseUrl: 'https://llm.internal/v1',
+      apiKey: 'k',
+      bounds: BOUNDS,
+      fetchImpl: gateway.fetchImpl,
+    });
+    const seen: AiOutcome[] = [];
+
+    const handle = await startRun(db(), workspace.id, provider, {
+      feature: 'classification',
+      task: TASK,
+      requests: [
+        { customId: 'a', content: 'x' },
+        { customId: 'b', content: 'y' },
+      ],
+      onResult: async (outcome) => void seen.push(outcome),
+      priority: 200,
+    });
+
+    expect(handle.state).toBe('completed');
+    expect(handle.delivered).toBe(2);
+    expect(seen.map((outcome) => outcome.customId).sort()).toEqual(['a', 'b']);
+    // Nothing is left outstanding, so there is nothing to collect later.
+    expect(
+      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.collect_classifications' }),
+    ).toBe(0);
+  });
+
+  it('keeps results already written when a run dies partway through', async () => {
+    const workspace = await seedWorkspace(db());
+    const gateway = stubGateway(() => ({ content: { colour: 'blue' } }));
+    const provider = new OpenAiCompatibleProvider('test-model', {
+      baseUrl: 'https://llm.internal/v1',
+      apiKey: 'k',
+      bounds: { ...BOUNDS, maxConcurrency: 1 },
+      fetchImpl: gateway.fetchImpl,
+    });
+    const written: string[] = [];
+
+    await expect(
+      startRun(db(), workspace.id, provider, {
+        feature: 'classification',
+        task: TASK,
+        requests: [
+          { customId: 'a', content: 'x' },
+          { customId: 'b', content: 'y' },
+          { customId: 'c', content: 'z' },
+        ],
+        // The worker process dies on the second item.
+        onResult: async (outcome) => {
+          if (written.length === 1) throw new Error('worker died');
+          written.push(outcome.customId);
+        },
+        priority: 200,
+      }),
+    ).rejects.toThrow('worker died');
+
+    // The first result survives; the rest are simply still eligible.
+    expect(written).toEqual(['a']);
+  });
+});
+
+describe('result interpretation', () => {
+  it('reports a malformed payload rather than guessing at it', () => {
+    expect(parseJsonOutput('a', '{oops')).toEqual({
+      customId: 'a',
+      status: 'failed',
+      reason: 'Model output was not valid JSON',
+    });
+    expect(parseJsonOutput('a', '"a string"')).toMatchObject({ status: 'failed' });
+  });
+
+  it('lets a feature reject a value outside its own set, and never coerces', () => {
+    const validate = (raw: unknown) =>
+      (raw as { colour?: string }).colour === 'blue'
+        ? ({ ok: true, value: 'blue' } as const)
+        : ({ ok: false, reason: 'colour outside the fixed set' } as const);
+
+    expect(interpretResult({ customId: 'a', status: 'ok', value: { colour: 'blue' } }, validate)).toEqual(
+      { customId: 'a', status: 'ok', value: 'blue' },
+    );
+    expect(
+      interpretResult({ customId: 'a', status: 'ok', value: { colour: 'puce' } }, validate),
+    ).toEqual({ customId: 'a', status: 'failed', reason: 'colour outside the fixed set' });
+    // A transport failure passes straight through.
+    expect(interpretResult({ customId: 'a', status: 'failed', reason: 'timeout' }, validate)).toEqual({
+      customId: 'a',
+      status: 'failed',
+      reason: 'timeout',
+    });
+  });
+});
+
+describe('content addressing', () => {
+  it('does not depend on the order the caller wrote its fields in', () => {
+    expect(contentDigest({ a: 1, b: 2 })).toBe(contentDigest({ b: 2, a: 1 }));
+    expect(contentDigest({ a: 1, b: 2 })).not.toBe(contentDigest({ a: 1, b: 3 }));
+  });
+});
+
+/**
+ * design D10: the provider seam is server-side, and the way to guarantee a credential cannot
+ * reach a browser is for no client-reachable module to be able to import it.
+ */
+describe('the AI seam is server-side only', () => {
+  function sourceFiles(dir: string): string[] {
+    return readdirSync(dir).flatMap((entry) => {
+      const path = join(dir, entry);
+      if (statSync(path).isDirectory()) return sourceFiles(path);
+      return path.endsWith('.ts') || path.endsWith('.tsx') ? [path] : [];
+    });
+  }
+
+  it('exposes no AI configuration to the browser', () => {
+    const source = readFileSync('src/config/env.ts', 'utf8');
+    const aiVariables = [...source.matchAll(/'(AI_[A-Z_]+)'/g)].map((match) => match[1]!);
+
+    expect(aiVariables.length).toBeGreaterThan(0);
+    expect(aiVariables.filter((name) => name.startsWith('NEXT_PUBLIC_'))).toEqual([]);
+    expect(source).not.toContain('NEXT_PUBLIC_AI');
+  });
+
+  it('is imported only by server modules and job handlers', () => {
+    const importers = [...sourceFiles('src'), ...sourceFiles('app')].filter(
+      (file) => !file.startsWith(join('src', 'ai')) && /from '[^']*\/ai\/[a-z-]+'/.test(readFileSync(file, 'utf8')),
+    );
+
+    // Client components are the thing being excluded; a file carrying 'use client' must never
+    // appear here, and neither must the analysis layer the read surfaces are built on.
+    for (const file of importers) {
+      expect(readFileSync(file, 'utf8')).not.toMatch(/^\s*'use client'/m);
+      expect(file.startsWith(join('src', 'analysis'))).toBe(false);
+    }
+  });
+
+  it('keeps the vendor SDK behind the seam', () => {
+    const importers = sourceFiles('src').filter((file) =>
+      /from '@anthropic-ai\/sdk'/.test(readFileSync(file, 'utf8')),
+    );
+
+    expect(importers).toEqual([join('src', 'ai', 'anthropic.ts')]);
+  });
+});
