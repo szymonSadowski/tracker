@@ -274,20 +274,16 @@ describe('the spend bound', () => {
     expect(stored.effectiveSpendBoundCents).toBe(aiDefaults().insightSpendBoundCents);
   });
 
-  it("lets a workspace's own bound win, and never writes the deployment default back", async () => {
+  it('ignores a stale per-workspace bound rather than letting it trap the workspace', async () => {
     const workspace = await seedWorkspace(db());
 
-    await saveInsightSettings(db(), workspace.id, { enabled: true, spendBoundCents: 42 });
+    // A leftover from when the settings page exposed a numeric field. Nothing can set one now,
+    // and one set below a chunk's estimate would pause every pass forever.
+    await saveInsightSettings(db(), workspace.id, { enabled: true, spendBoundCents: 2 });
 
     const settings = await loadInsightSettings(db(), workspace.id);
-    expect(settings.effectiveSpendBoundCents).toBe(42);
-    // The derived value is never persisted, so raising the deployment default reaches every
-    // workspace that has not overridden it.
-    const { rows } = await db().query<{ spend_bound_cents: number | null }>(
-      'SELECT spend_bound_cents FROM workspace_insight_settings WHERE workspace_id = $1',
-      [workspace.id],
-    );
-    expect(rows[0]!.spend_bound_cents).toBe(42);
+    expect(settings.effectiveSpendBoundCents).toBe(aiDefaults().insightSpendBoundCents);
+    expect(settings.effectiveSpendBoundCents).toBeGreaterThan(2);
   });
 });
 

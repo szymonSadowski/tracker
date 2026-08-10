@@ -4,6 +4,7 @@ import { db } from '@/db/client';
 import { loadWorkspacePage } from '@/ui/page-access';
 import { workspacesForCurrentUser } from '@/auth/current';
 import { getWorkspace } from '@/workspaces/store';
+import { QueueNudge } from '@/ui/queue-nudge';
 
 /** Application shell: navigation, workspace switching, and sign-out. */
 export default async function WorkspaceLayout({
@@ -23,6 +24,9 @@ export default async function WorkspaceLayout({
 
   return (
     <div className="shell">
+      {/* Moves the queue while someone is here, on a deployment whose only other trigger is a
+          schedule that can be many minutes late. Renders nothing. */}
+      <QueueNudge />
       <header className="topbar">
         <Link className="brand" href={`/w/${workspaceId}`}>
           TRACKER

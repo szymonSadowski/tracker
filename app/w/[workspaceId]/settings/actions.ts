@@ -5,6 +5,9 @@ import { db } from '@/db/client';
 import { AccessDeniedError } from '@/auth/access';
 import { requireWorkspaceAccess } from '@/auth/current';
 import { saveClassificationSettings } from '@/classification/store';
+import { CLASSIFICATION_JOB_PRIORITY } from '@/classification/service';
+import { INSIGHT_JOB_PRIORITY } from '@/insights/service';
+import { enqueue } from '@/jobs/queue';
 import { saveInsightSettings, overrideComplexity } from '@/insights/store';
 import { MAX_COMPLEXITY_SCORE, MIN_COMPLEXITY_SCORE } from '@/insights/model';
 
@@ -48,6 +51,15 @@ export async function toggleClassificationAction(
       // Turning it back on clears a pause the previous bound caused; the next run decides afresh.
       pausedReason: null,
     });
+    if (enabled) {
+      await enqueue(db(), {
+        workspaceId,
+        type: 'workspace.classify_pull_requests',
+        payload: {},
+        dedupeKey: `classification:${workspaceId}`,
+        priority: CLASSIFICATION_JOB_PRIORITY,
+      });
+    }
   } catch (error) {
     fail(error);
   }
@@ -72,6 +84,19 @@ export async function toggleInsightsAction(workspaceId: string, enabled: boolean
       spendBoundCents: null,
       pausedReason: null,
     });
+    // Start the work now rather than waiting for the next scheduled sweep. Turning a feature on
+    // and seeing nothing happen for half an hour reads as broken, and the sweep's cadence is
+    // about keeping up with ingestion, not about how fast a deliberate action should take effect.
+    // The dedupe key means this collapses into any run already pending.
+    if (enabled) {
+      await enqueue(db(), {
+        workspaceId,
+        type: 'workspace.generate_insights',
+        payload: {},
+        dedupeKey: `insights:${workspaceId}`,
+        priority: INSIGHT_JOB_PRIORITY,
+      });
+    }
   } catch (error) {
     fail(error);
   }

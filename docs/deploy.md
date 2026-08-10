@@ -116,7 +116,7 @@ browser bundle.
 | `AI_MODEL` | default model for every feature |
 | `AI_CLASSIFICATION_MODEL`, `AI_INSIGHTS_MODEL` | per-feature overrides |
 | `AI_REQUEST_TIMEOUT_MS`, `AI_MAX_CONCURRENCY`, `AI_MAX_RETRIES` | bounds on the synchronous path |
-| `AI_INSIGHT_SPEND_BOUND_CENTS` | insight spend bound per workspace per period; default `500` |
+| `AI_INSIGHT_SPEND_BOUND_CENTS` | insight spend bound per workspace per period; default `500`. Authoritative — no per-workspace value is consulted |
 
 **Unset is a supported state.** Both features report themselves unconfigured, no request is
 attempted, no job fails, and every deterministic metric is computed and displayed normally. Set but
@@ -496,6 +496,20 @@ Set these in the Vercel project, on top of the [required variables](#required--a
 Set these on **Preview** as well as Production if you want preview deployments to work at all. Vercel
 scopes environment variables per environment, and a preview without them fails with
 `Missing required environment variable GITHUB_APP_ID` — which looks like a code fault and isn't.
+
+### The request-driven nudge
+
+`POST /api/jobs/nudge` runs one drain pass on behalf of a signed-in member, and every workspace
+page fires it once on load (`src/ui/queue-nudge.tsx`). On a deployment with no resident worker this
+is what makes the product feel alive: turn a feature on, and the work starts within seconds instead
+of at the next scheduled tick.
+
+It is **not** a replacement for the scheduled trigger — no visitors means no draining, so overnight
+syncs and long backlogs still need the schedule. It differs from `/api/jobs/drain` in three ways:
+it authenticates with a session rather than `JOBS_DRAIN_SECRET`; it is throttled to one pass a
+minute across all instances (a row in `scheduled_tasks`, claimed with the same lock the scheduler
+uses); and, like the drain, it accepts nothing from its caller, so a member can nudge the queue but
+cannot aim it.
 
 ### Driving the drain
 
