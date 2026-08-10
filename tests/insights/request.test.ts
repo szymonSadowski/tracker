@@ -1,0 +1,261 @@
+/**
+ * Asking for a pull request to be analyzed (design D12, D10 as amended, spec: pr-insights
+ * "Insights are generated on request, never swept").
+ *
+ * D12 gives a browser a path to the deployment's AI budget, which D10 originally asserted did not
+ * exist. What makes that defensible is the set of bounds on the path, so each bound is a test: the
+ * feature must be permitted, the target must be a pull request in the workspace, the spend gate
+ * refuses rather than enqueues, a repeat click costs nothing, and one member cannot loop it.
+ */
+import { describe, expect, it, onTestFinished } from 'vitest';
+import { databaseFixture } from '../helpers/db';
+import {
+  at,
+  seedCommit,
+  seedContributor,
+  seedFile,
+  seedPullRequest,
+  seedRepository,
+  seedUser,
+  seedWorkspace,
+} from '../helpers/factories';
+import { analyzePullRequest } from '../../src/analysis/service';
+import { requestInsight } from '../../src/insights/request';
+import { ESTIMATED_CENTS_PER_INSIGHT } from '../../src/insights/service';
+import { claimInsights, listEligible, saveInsightSettings } from '../../src/insights/store';
+
+const db = databaseFixture();
+
+function withEnv(name: string, value: string | undefined): void {
+  const previous = process.env[name];
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+  onTestFinished(() => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  });
+}
+
+/** A configured deployment, without which every request is refused as unconfigured. */
+function configuredProvider(): void {
+  withEnv('AI_PROVIDER', 'openai-compatible');
+  withEnv('AI_BASE_URL', 'https://openllm.example/v1');
+  withEnv('AI_API_KEY', 'test-key');
+  withEnv('AI_MODEL', 'test-model');
+}
+
+async function scenario(options: { enabled?: boolean; pullRequests?: number } = {}) {
+  const workspace = await seedWorkspace(db());
+  const repository = await seedRepository(db(), workspace.id);
+  const author = await seedContributor(db(), workspace.id, { login: 'ada' });
+  const member = await seedUser(db(), { login: 'member' });
+  await saveInsightSettings(db(), workspace.id, { enabled: options.enabled ?? true });
+
+  const pullRequestIds: string[] = [];
+  for (let index = 0; index < (options.pullRequests ?? 1); index++) {
+    const pr = await seedPullRequest(db(), {
+      workspaceId: workspace.id,
+      repositoryId: repository.id,
+      authorContributorId: author.id,
+      title: `Fix the rate limiter ${index}`,
+      mergedAt: at(4 + index),
+    });
+    await seedFile(db(), {
+      workspaceId: workspace.id,
+      pullRequestId: pr.id,
+      path: 'src/limiter.ts',
+      additions: 4,
+      deletions: 2,
+    });
+    await seedCommit(db(), {
+      workspaceId: workspace.id,
+      pullRequestId: pr.id,
+      committedAt: at(2),
+    });
+    await db().transaction((tx) => analyzePullRequest(tx, pr.id));
+    pullRequestIds.push(pr.id);
+  }
+  return { workspaceId: workspace.id, memberId: member.id, pullRequestIds };
+}
+
+const jobCount = async (workspaceId: string) =>
+  (
+    await db().query<{ count: number }>(
+      `SELECT count(*)::int AS count FROM jobs
+        WHERE workspace_id = $1 AND type = 'workspace.generate_insights'`,
+      [workspaceId],
+    )
+  ).rows[0]!.count;
+
+describe('a member asks for a pull request to be analyzed', () => {
+  it('queues a job and returns, without calling a model', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds } = await scenario();
+
+    const outcome = await requestInsight(db(), {
+      workspaceId,
+      pullRequestId: pullRequestIds[0]!,
+      requestedBy: memberId,
+    });
+
+    expect(outcome).toEqual({ status: 'queued' });
+    expect(await jobCount(workspaceId)).toBe(1);
+    const { rows } = await db().query<{ payload: unknown }>(
+      `SELECT payload FROM jobs WHERE type = 'workspace.generate_insights'`,
+    );
+    const payload = rows[0]!.payload as { pullRequestIds: string[]; requestedBy: string };
+    expect(payload.pullRequestIds).toEqual([pullRequestIds[0]]);
+    expect(payload.requestedBy).toBe(memberId);
+  });
+
+  it('costs nothing the second time, while the first is still queued', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds } = await scenario();
+    const request = () =>
+      requestInsight(db(), {
+        workspaceId,
+        pullRequestId: pullRequestIds[0]!,
+        requestedBy: memberId,
+      });
+
+    await request();
+    expect(await request()).toEqual({ status: 'in_flight' });
+    expect(await jobCount(workspaceId)).toBe(1);
+  });
+
+  it('costs nothing the second time, once the run has claimed the pull request', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds } = await scenario();
+    const [input] = await listEligible(db(), workspaceId);
+    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+
+    const outcome = await requestInsight(db(), {
+      workspaceId,
+      pullRequestId: pullRequestIds[0]!,
+      requestedBy: memberId,
+    });
+
+    expect(outcome).toEqual({ status: 'in_flight' });
+    expect(await jobCount(workspaceId)).toBe(0);
+  });
+
+  it('refuses when insights are off for the workspace', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds } = await scenario({ enabled: false });
+
+    const outcome = await requestInsight(db(), {
+      workspaceId,
+      pullRequestId: pullRequestIds[0]!,
+      requestedBy: memberId,
+    });
+
+    expect(outcome).toEqual({ status: 'off' });
+    expect(await jobCount(workspaceId)).toBe(0);
+  });
+
+  it('refuses when no provider is configured', async () => {
+    withEnv('AI_PROVIDER', undefined);
+    const { workspaceId, memberId, pullRequestIds } = await scenario();
+
+    const outcome = await requestInsight(db(), {
+      workspaceId,
+      pullRequestId: pullRequestIds[0]!,
+      requestedBy: memberId,
+    });
+
+    expect(outcome).toEqual({ status: 'unconfigured' });
+    expect(await jobCount(workspaceId)).toBe(0);
+  });
+
+  it('refuses when the spend bound leaves no room, and says so where owners can see it', async () => {
+    configuredProvider();
+    withEnv('AI_INSIGHT_SPEND_BOUND_CENTS', String(ESTIMATED_CENTS_PER_INSIGHT - 1));
+    const { workspaceId, memberId, pullRequestIds } = await scenario();
+
+    const outcome = await requestInsight(db(), {
+      workspaceId,
+      pullRequestId: pullRequestIds[0]!,
+      requestedBy: memberId,
+    });
+
+    expect(outcome.status).toBe('over_bound');
+    expect(await jobCount(workspaceId)).toBe(0);
+    const { rows } = await db().query<{ paused_reason: string | null }>(
+      'SELECT paused_reason FROM workspace_insight_settings WHERE workspace_id = $1',
+      [workspaceId],
+    );
+    expect(rows[0]!.paused_reason).toContain('spend bound');
+  });
+
+  it('refuses a member who asks more often than the rate allows, leaving the bound untouched', async () => {
+    configuredProvider();
+    withEnv('AI_INSIGHT_REQUESTS_PER_MEMBER_PER_HOUR', '1');
+    const { workspaceId, memberId, pullRequestIds } = await scenario({ pullRequests: 2 });
+
+    expect(
+      await requestInsight(db(), {
+        workspaceId,
+        pullRequestId: pullRequestIds[0]!,
+        requestedBy: memberId,
+      }),
+    ).toEqual({ status: 'queued' });
+
+    const second = await requestInsight(db(), {
+      workspaceId,
+      pullRequestId: pullRequestIds[1]!,
+      requestedBy: memberId,
+    });
+
+    expect(second).toEqual({ status: 'rate_limited', perHour: 1 });
+    // A refused request enqueues nothing, so it cannot consume the workspace's remaining bound.
+    expect(await jobCount(workspaceId)).toBe(1);
+    const { rows } = await db().query<{ spend_consumed_cents: number }>(
+      'SELECT spend_consumed_cents FROM workspace_insight_settings WHERE workspace_id = $1',
+      [workspaceId],
+    );
+    expect(rows[0]!.spend_consumed_cents).toBe(0);
+  });
+
+  it('does nothing for a pull request that already carries a current insight', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds } = await scenario();
+    const [input] = await listEligible(db(), workspaceId);
+    const { recordInsight } = await import('../../src/insights/store');
+    await recordInsight(db(), workspaceId, input!, {
+      status: 'insighted',
+      score: 3,
+      description: 'Corrects an off-by-one.',
+      rationale: 'Small and subtle.',
+      diffTruncated: false,
+    });
+
+    const outcome = await requestInsight(db(), {
+      workspaceId,
+      pullRequestId: pullRequestIds[0]!,
+      requestedBy: memberId,
+    });
+
+    expect(outcome).toEqual({ status: 'current' });
+    expect(await jobCount(workspaceId)).toBe(0);
+  });
+});
+
+/**
+ * Authorization is not in `requestInsight` — only the request context can answer "may this person
+ * read that repository". What is asserted here is that the action establishes it before reaching
+ * the enqueue, exactly as the owner-only correction does (design D10).
+ */
+describe('the analyze action', () => {
+  it('re-checks read access server-side, whatever the browser sent', async () => {
+    const { readFileSync } = await import('node:fs');
+    const action = readFileSync('app/w/[workspaceId]/pulls/actions.ts', 'utf8');
+
+    expect(action).toMatch(/requestInsightAction[\s\S]*requireWorkspaceAccess\(workspaceId\)/);
+    expect(action).toMatch(/requestInsightAction[\s\S]*assertRepositoryVisible\(access,/);
+    // A pull request outside the workspace is not found rather than refused, so the action cannot
+    // be used to discover which pull requests exist.
+    expect(action).toMatch(/AccessDeniedError\('Not found'\)/);
+    // The only thing it accepts is an id: no caller-supplied text can reach the provider.
+    expect(action).not.toMatch(/formData\.get\('(content|prompt|text)'\)/);
+  });
+});

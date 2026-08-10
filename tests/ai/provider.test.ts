@@ -57,6 +57,10 @@ function config(overrides: Partial<AiConfig> = {}): AiConfig {
     maxConcurrency: 4,
     maxRetries: 3,
     insightSpendBoundCents: 500,
+    spendPeriodDays: 30,
+    inputCentsPerMillionTokens: 0,
+    outputCentsPerMillionTokens: 0,
+    insightRequestsPerMemberPerHour: 20,
     ...overrides,
   };
 }

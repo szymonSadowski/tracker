@@ -6,7 +6,6 @@ import { AccessDeniedError } from '@/auth/access';
 import { requireWorkspaceAccess } from '@/auth/current';
 import { saveClassificationSettings } from '@/classification/store';
 import { CLASSIFICATION_JOB_PRIORITY } from '@/classification/service';
-import { INSIGHT_JOB_PRIORITY } from '@/insights/service';
 import { enqueue } from '@/jobs/queue';
 import { saveInsightSettings, overrideComplexity } from '@/insights/store';
 import { MAX_COMPLEXITY_SCORE, MIN_COMPLEXITY_SCORE } from '@/insights/model';
@@ -69,9 +68,15 @@ export async function toggleClassificationAction(
 /**
  * Turn insights on or off.
  *
- * Turning them on is what starts sending diff content to the configured provider; the control that
- * submits this says so and names the provider (design R8). Turning them off stops every further
- * retrieval and transmission, and leaves stored insights visible.
+ * **This is a permission gate, not a start button** (design D12). Turning insights on permits
+ * generation in this workspace and enqueues nothing: no diff is retrieved and no provider call is
+ * made until a member asks for a particular pull request from the list. Sweeping the backlog on
+ * enable is what this action used to do, and it is what turned a 500c bound into a budget for
+ * analyzing hundreds of pull requests nobody would read.
+ *
+ * What turning it on does mean is that diff content can now be sent to the configured provider;
+ * the control that submits this says so and names the provider (design R8). Turning it off stops
+ * every further retrieval and transmission, and leaves stored insights visible.
  */
 export async function toggleInsightsAction(workspaceId: string, enabled: boolean): Promise<void> {
   try {
@@ -84,19 +89,6 @@ export async function toggleInsightsAction(workspaceId: string, enabled: boolean
       spendBoundCents: null,
       pausedReason: null,
     });
-    // Start the work now rather than waiting for the next scheduled sweep. Turning a feature on
-    // and seeing nothing happen for half an hour reads as broken, and the sweep's cadence is
-    // about keeping up with ingestion, not about how fast a deliberate action should take effect.
-    // The dedupe key means this collapses into any run already pending.
-    if (enabled) {
-      await enqueue(db(), {
-        workspaceId,
-        type: 'workspace.generate_insights',
-        payload: {},
-        dedupeKey: `insights:${workspaceId}`,
-        priority: INSIGHT_JOB_PRIORITY,
-      });
-    }
   } catch (error) {
     fail(error);
   }

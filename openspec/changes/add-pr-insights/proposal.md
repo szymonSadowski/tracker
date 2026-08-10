@@ -22,6 +22,13 @@ wrong order — the provider seam comes first.
 - **All AI work is asynchronous and server-side.** Every model call happens in a queued background
   job. No page render, server action, or API route ever waits on a model, and no provider credential,
   endpoint, or model id is reachable from the browser.
+- **Insights are generated when someone asks for them.** Each pull request without an insight carries
+  an `AI Analyze` control; clicking it enqueues a job and returns immediately, and the row reads
+  *pending* until the result lands. There is no background sweep over the backlog — a workspace's
+  setting permits insights rather than starting them. Any member who can read the repository may
+  trigger analysis of a pull request in it, bounded by the workspace spend bound, made idempotent by
+  the in-flight claim, and rate limited per member. This keeps spend proportional to attention instead
+  of to backlog size.
 - **Per-pull-request insights.** A new AI pass produces, for each pull request, a complexity score
   (1–5), a complexity band (low / medium / high), a one-sentence description of what the change does,
   and a short rationale for the score. It is a glance, not a review: it never comments on
@@ -45,8 +52,9 @@ wrong order — the provider seam comes first.
   code.
 
 Not in scope: line-level or file-level review, correctness or risk judgments, any suggestion to
-change code, storing diffs, any interactive or on-demand AI surface, and any use of insight output as
-an input to a deterministic metric.
+change code, storing diffs, any surface where a viewer *waits* on a model, and any use of insight
+output as an input to a deterministic metric. Requesting that a pull request be analyzed is in scope;
+watching one be analyzed is not.
 
 ## Capabilities
 
@@ -81,8 +89,9 @@ an input to a deterministic metric.
   content — the endpoint `src/github/rest.ts` already uses for file enumeration. It respects the
   existing rate limit safety threshold and pauses rather than competing with ingestion.
 - **Database**: one migration adding `pr_insights` and `workspace_insight_settings`, mirroring the
-  `pr_classifications` shape and joined to `pull_requests` by key. No existing table is altered, and
-  no diff content is stored.
+  `pr_classifications` shape and joined to `pull_requests` by key, plus a follow-on migration adding
+  the `pending` status, `run_id`, and `dispatched_at` to `pr_insights` and a spend period reset to
+  `workspace_insight_settings`. No existing table is altered, and no diff content is stored.
 - **Configuration**: new `AI_PROVIDER`, `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` (and the classification
   and insight model overrides) in `src/config/env.ts` and `.env.example`; none prefixed
   `NEXT_PUBLIC_`; `docs/deploy.md` and `docs/architecture.md` updated, including what pointing the

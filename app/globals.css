@@ -745,6 +745,49 @@ td.absent {
   margin: 0 0 0.3rem;
 }
 
+/*
+ * The analyze control sits beside the "unavailable" summary rather than inside it: a pull request
+ * nobody has asked about is the state this button exists to change, and burying it behind a
+ * disclosure triangle would hide the feature's only trigger (design D12).
+ */
+.complexity-absent {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.analyze button {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.1rem 0.55rem;
+  font: inherit;
+  font-size: 0.75rem;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.analyze button:hover {
+  color: var(--text);
+  border-color: var(--text);
+}
+
+/*
+ * How much of each bucket the complexity shares are computed over. Small, and beneath the chart,
+ * but not optional: analysis is requested rather than swept, so the shares describe a self-selected
+ * sample and the sample size is the thing that keeps them honest (design R11).
+ */
+.chart-sample {
+  font-size: 0.8rem;
+  margin-top: 0.5rem;
+}
+
+.chart-sample caption {
+  text-align: left;
+  color: var(--muted);
+  padding-bottom: 0.2rem;
+}
+
 /* switch ----------------------------------------------------------------- */
 
 /*

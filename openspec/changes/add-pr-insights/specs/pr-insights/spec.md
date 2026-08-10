@@ -203,16 +203,57 @@ or size metric, and SHALL NOT change any classification-derived ratio.
 - **WHEN** all stored insights are deleted
 - **THEN** every deterministic metric and every classification-derived ratio is unaffected
 
+### Requirement: Insights are generated on request, never swept
+
+The system SHALL generate an insight for a pull request only when a member has asked for that pull
+request to be analyzed. The system SHALL NOT generate insights for a workspace's backlog automatically.
+Enabling insights for a workspace SHALL permit generation rather than start it.
+
+#### Scenario: Insights are enabled for a workspace
+
+- **WHEN** a workspace owner turns insights on
+- **THEN** no insight is generated and no diff is retrieved until a member requests one
+- **AND** pull requests without insights show a control for requesting one
+
+#### Scenario: A member requests an insight
+
+- **WHEN** a member who can read a pull request requests that it be analyzed
+- **THEN** the request returns without waiting on the model
+- **AND** the pull request is reported as pending until a result is stored
+
+#### Scenario: A member requests an insight twice
+
+- **WHEN** a member requests analysis of a pull request whose analysis is already in flight
+- **THEN** no second provider call is made and no additional spend is recorded
+
+#### Scenario: A member who cannot read the pull request requests an insight
+
+- **WHEN** a request names a pull request the caller cannot read
+- **THEN** it is refused and no diff is retrieved
+
+#### Scenario: A member requests analysis repeatedly
+
+- **WHEN** one member requests analysis more often than the per-member rate allows
+- **THEN** further requests are refused until the rate permits them
+- **AND** the workspace's remaining spend bound is unaffected by the refused requests
+
+#### Scenario: Insights are disabled for the workspace
+
+- **WHEN** a workspace has insights turned off
+- **THEN** no control for requesting analysis is offered
+- **AND** a request naming a pull request in that workspace is refused
+
 ### Requirement: Insight work is bounded and observable
 
-The system SHALL bound insight throughput and spend per workspace, SHALL run it at no higher priority
-than classification and lower than ingestion, and SHALL expose how many pull requests have insights,
-are pending, and have failed, together with the current revision.
+The system SHALL bound insight spend per workspace per period, SHALL run generation at no higher
+priority than classification and lower than ingestion, and SHALL expose how many pull requests have
+insights, are in flight, and have failed, together with the current revision. Recorded spend SHALL
+reflect work the provider delivered, not work dispatched to it.
 
-#### Scenario: A large backlog is processed
+#### Scenario: A set of requested pull requests is processed
 
-- **WHEN** a workspace has a large backlog of pull requests without insights
-- **THEN** insight generation proceeds within the configured rate and spend bounds
+- **WHEN** several pull requests have been requested for analysis
+- **THEN** generation proceeds within the configured rate and spend bounds
 - **AND** ingestion, analysis, and classification are not delayed by it
 
 #### Scenario: A spend bound is reached
@@ -220,6 +261,36 @@ are pending, and have failed, together with the current revision.
 - **WHEN** a workspace reaches its configured insight spend bound for a period
 - **THEN** insight generation pauses rather than failing
 - **AND** the pause and its reason are visible to workspace owners
+
+#### Scenario: Part of the requested work is affordable
+
+- **WHEN** the remaining spend bound covers some but not all of the pull requests awaiting analysis
+- **THEN** the affordable ones are analyzed
+- **AND** the remainder stay eligible rather than being failed
+
+#### Scenario: Work is dispatched but not yet delivered
+
+- **WHEN** analysis has been dispatched to the provider and no result has yet been returned
+- **THEN** those pull requests are not dispatched again
+- **AND** recorded spend does not yet include them
+
+#### Scenario: A dispatched run never delivers a result
+
+- **WHEN** dispatched analysis returns no result within the run time limit
+- **THEN** the affected pull requests become eligible to be requested again
+- **AND** no spend is recorded for the run that delivered nothing
+
+#### Scenario: Recorded spend is compared against what the provider reports
+
+- **WHEN** the provider reports the usage a completed request consumed
+- **THEN** the recorded spend for that workspace reflects the reported usage
+- **AND** an estimate is used only where the provider reports no usage
+
+#### Scenario: A spend period elapses
+
+- **WHEN** a workspace's spend period ends
+- **THEN** its recorded consumption for the new period starts from nothing
+- **AND** a workspace paused only by the previous period's bound can generate insights again
 
 #### Scenario: An owner inspects insight state
 

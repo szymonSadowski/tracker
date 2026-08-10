@@ -15,6 +15,7 @@ import { COMPLEXITY_BANDS } from '@/insights/model';
 import { syncStatus } from '@/repositories/store';
 import { CoverageNotice, PeriodSelector } from '@/ui/components';
 import { SyncRepositoryButton } from './sync-repository';
+import { requestInsightAction } from './actions';
 import { overrideComplexityAction } from '../settings/actions';
 import {
   formatDate,
@@ -25,23 +26,38 @@ import {
 } from '@/ui/format';
 
 /**
- * One row's complexity (design D9, spec: analytics-dashboard).
+ * One row's complexity (design D9, D12, spec: analytics-dashboard).
  *
  * A native `<details>`, so the expansion ships no client JavaScript, makes no request, and
  * certainly triggers no model call — the page is a server component and stays one (design D1,
  * D10). Everything shown here is a stored value.
+ *
+ * `canRequest` says insights are permitted for this workspace and the provider is configured. It
+ * is what decides whether an `AI Analyze` control appears at all: with insights off there is no
+ * control, and nothing this page renders can enqueue anything on its own.
  */
 function ComplexityCell({
   pullRequest,
-  pending,
+  canRequest,
   workspaceId,
   isOwner,
 }: {
   pullRequest: PullRequestListItem;
-  pending: boolean;
+  canRequest: boolean;
   workspaceId: string;
   isOwner: boolean;
 }) {
+  const pending = pullRequest.insightStatus === 'pending';
+
+  // Shown only where there is something to ask for: no insight, and none in flight. Clicking it
+  // enqueues a job and returns — it never waits on a model (design D1, D12).
+  const analyze =
+    canRequest && !pending && pullRequest.complexityBand === null ? (
+      <form className="analyze" action={requestInsightAction.bind(null, workspaceId)}>
+        <input type="hidden" name="pullRequestId" value={pullRequest.id} />
+        <button type="submit">AI Analyze</button>
+      </form>
+    ) : null;
   const override = isOwner ? (
     // A plain form posting a score to a server action, which re-checks owner access itself. The
     // control being rendered is not the authorization (design D10).
@@ -66,20 +82,24 @@ function ComplexityCell({
 
   if (pullRequest.complexityBand === null) {
     // *Pending* and *unavailable* are different claims: one says an insight is coming, the other
-    // says none is (spec: "An entry is awaiting its insight").
+    // says none is (spec: "An entry is awaiting its insight"). Under a request-driven trigger the
+    // difference is whether somebody asked — pending is a dispatched run, not a backlog position.
     return pending ? (
       <span className="muted">Pending</span>
     ) : (
-      <details className="complexity">
-        <summary>{UNAVAILABLE}</summary>
-        <div className="complexity-detail">
-          <p className="muted">
-            No insight is available for this pull request
-            {pullRequest.insightFailureReason ? `: ${pullRequest.insightFailureReason}` : '.'}
-          </p>
-          {override}
-        </div>
-      </details>
+      <div className="complexity-absent">
+        <details className="complexity">
+          <summary>{UNAVAILABLE}</summary>
+          <div className="complexity-detail">
+            <p className="muted">
+              No insight is available for this pull request
+              {pullRequest.insightFailureReason ? `: ${pullRequest.insightFailureReason}` : '.'}
+            </p>
+            {override}
+          </div>
+        </details>
+        {analyze}
+      </div>
     );
   }
 
@@ -184,8 +204,9 @@ export default async function PullRequestsPage({
 
   /**
    * The three states a row's complexity can be in are not the same thing and are not shown the
-   * same way: *pending* means an insight is coming, *unavailable* means none will come until
-   * something changes, and a band means there is one.
+   * same way: *pending* means a run has been dispatched for it, *unavailable* means nobody has
+   * asked, and a band means there is an insight. Which of the three a row is in comes from that
+   * row, not from the workspace — the workspace only decides whether asking is possible at all.
    */
   const insightsRunning = insights.availability === 'running';
 
@@ -322,6 +343,14 @@ export default async function PullRequestsPage({
         configured" and on "turned off", and can only wait on "unavailable" (spec:
         analytics-dashboard "Insights are unavailable for the workspace").
       */}
+      {/*
+        A request the spend bound refused says so, rather than leaving the row silently
+        unanalyzed (spec: analytics-dashboard "The workspace spend bound is reached").
+      */}
+      {insights.canRequest && insights.pausedReason ? (
+        <p className="notice">{insights.pausedReason}</p>
+      ) : null}
+
       {insightsRunning ? null : (
         <p className="notice">
           {insights.availability === 'unconfigured'
@@ -390,7 +419,7 @@ export default async function PullRequestsPage({
                 <td className={pullRequest.complexityBand === null ? 'absent' : undefined}>
                   <ComplexityCell
                     pullRequest={pullRequest}
-                    pending={insightsRunning}
+                    canRequest={insights.canRequest}
                     workspaceId={workspaceId}
                     isOwner={access.role === 'owner'}
                   />

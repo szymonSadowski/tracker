@@ -50,7 +50,9 @@ Two binding constraints:
 - Per-workspace provider credentials. Provider configuration is per deployment.
 - Migrating existing `pr_classifications` rows. A provider change does not invalidate them.
 - Storing diffs. Patches are fetched, used, and discarded (D7).
-- Any interactive or on-demand AI surface. A viewer never waits on a model (D1).
+- Any interactive or on-demand AI *execution* surface. A viewer never waits on a model (D1).
+  On-demand *selection* — asking that a given pull request be analyzed, and getting a queued job for it
+  — is in scope as of D12, and is a different thing.
 
 ## Decisions
 
@@ -101,7 +103,8 @@ render, make spend a function of page views, and re-run the model on every refre
 
 **Consequence for the UI:** every AI-derived surface reads stored results only. A pull request with
 no insight yet renders as *pending*, not as a spinner waiting on a model, and opening a page never
-triggers generation.
+triggers generation. As of D12 an explicit *click* may enqueue generation — it still never performs
+it, and the response the browser gets back is a re-rendered row, never a model's output.
 
 ### D2: An `AiTask` describes the request; the adapter translates it
 
@@ -167,12 +170,20 @@ dropping the table leaves every other number intact."* Two probabilistic feature
 one revision bump, one spend bound, and one failure state covering two independently-versioned
 prompts — and `DROP TABLE pr_insights` would take classification with it.
 
-`pr_insights` columns: `workspace_id`, `pull_request_id`, `status` (`insighted` | `failed`),
-`complexity_score` (int, `CHECK BETWEEN 1 AND 5`), `complexity_band`
-(`CHECK IN ('low','medium','high')`), `description`, `score_rationale`, `failure_reason`,
-`diff_truncated` (bool, see D7), `content_hash`, `insight_version`, `human_corrected`,
-`corrected_by`, timestamps — with `CHECK ((status = 'insighted') = (complexity_score IS NOT NULL))`
-mirroring the classification table's invariant.
+`pr_insights` columns: `workspace_id`, `pull_request_id`, `status`
+(`pending` | `insighted` | `failed`), `complexity_score` (int, `CHECK BETWEEN 1 AND 5`),
+`complexity_band` (`CHECK IN ('low','medium','high')`), `description`, `score_rationale`,
+`failure_reason`, `diff_truncated` (bool, see D7), `run_id`, `dispatched_at`, `content_hash`,
+`insight_version`, `human_corrected`, `corrected_by`, timestamps — with
+`CHECK ((status = 'insighted') = (complexity_score IS NOT NULL))` mirroring the classification
+table's invariant.
+
+*Amended during implementation (D11).* `status` originally held `insighted | failed` only, and a row
+existed only once a result had landed. That made "this pull request has work in flight" unrepresentable,
+which on the batch path meant the same pull requests were selected and submitted again on every pass.
+`pending` is written at dispatch alongside `run_id` and `dispatched_at`; it carries a NULL
+`complexity_score`, so the invariant above holds unchanged. The row is still not a *result* — it is a
+claim, and D11 defines how a claim that never resolves is reclaimed.
 
 **Linked by key, in one direction only:**
 `PRIMARY KEY (workspace_id, pull_request_id)` with
@@ -259,14 +270,31 @@ field such a claim could occupy), and tested.
 
 A chunk job takes up to `INSIGHT_BATCH_SIZE` (25) eligible pull requests, fetches their diffs (D7),
 runs them at `AI_MAX_CONCURRENCY` (default 4), writes each result as it lands, and re-enqueues while
-eligible work remains. Per-pull-request jobs would put 25× the row churn through a queue whose
+eligible work remains.
+
+*Amended during implementation (D12).* The chunk shape stands, but "eligible work" no longer means
+"every pull request without an insight." Nothing enqueues this job on a timer; it is enqueued by an
+explicit request, and it drains the pull requests that were asked for. A chunk carrying one item is
+therefore the common case rather than a degenerate one, and the re-enqueue-while-work-remains rule
+applies only to a requested set larger than one chunk. The reasoning below — row churn, priority,
+drain budget — is unchanged, because it was always about the shape of the job, not its trigger.
+
+Per-pull-request jobs would still put 25× the row churn through a queue whose
 priority ordering already exists to keep this work behind ingestion. A chunk of 25 at concurrency 4
 also fits inside `JOBS_DRAIN_BUDGET_MS` on the drain deployment path, which one job per 1000 pull
 requests would not.
 
 Priority: `INSIGHT_JOB_PRIORITY = 210`, below classification's 200, which is below the file fill-in's
-150. Spend is checked before the chunk starts, using classification's estimate-then-pause mechanism
-(`ESTIMATED_CENTS_PER_INSIGHT`), because refusing to start is the safe direction to be wrong in.
+150.
+
+*Amended during implementation (D11).* This decision originally said spend is checked before the chunk
+starts, using classification's estimate-then-pause mechanism, "because refusing to start is the safe
+direction to be wrong in." Refusing to start is safe for the *whole chunk* only when the chunk is
+all-or-nothing, and it is not: a workspace with 20 eligible pull requests and headroom for 12 should
+generate 12, not zero. The gate takes the affordable prefix — `min(eligible, floor(headroom /
+estimate))` — and pauses only when that prefix is empty. Refusing to start is still the safe direction
+per item; it was never the safe direction per chunk, and as written it wedged a workspace that had
+budget left.
 
 ### D9: Presentation reuses the shapes that already exist
 
@@ -303,6 +331,128 @@ The provider seam is server-only, and nothing about it is reachable from the cli
   arbitrary text to the provider — so no path exists for a client to spend the deployment's AI budget
   or use the tracker as an open model relay.
 
+### D11: Dispatch is not completion — spend is charged on delivery, eligibility excludes in flight
+
+*Added during implementation, after step 8 (task 7.4) was attempted against a real workspace on the
+Anthropic provider. It produced 0 insights, 0 failures, and 380c of a 500c bound consumed, then paused
+permanently. Nothing had gone wrong at the provider; the accounting was wrong.*
+
+D1 established one asynchronous shape over two providers — *start a run, results land later* — and it
+holds. What did not hold is that D8's spend and progress accounting silently assumed the **synchronous**
+half of it. `startRun` returns two materially different things:
+
+```
+sync  (OpenLLM):    submit ─▶ results ─▶ return { state: 'completed', delivered: N }
+batch (Anthropic):  submit ─────────────▶ return { state: 'submitted', delivered: 0 }
+                          └────▶ (minutes to 24h later) collect job ─▶ results
+```
+
+Every accounting decision written against the first line is wrong on the second. Three consequences,
+all observed:
+
+1. **Duplicate dispatch.** `listEligible` selected on stored insight rows, and a row existed only on
+   result. Between submit and collect, the same pull requests stayed eligible, so the next drain pass
+   re-fetched their diffs and submitted a second batch for identical work.
+2. **Spend charged for nothing.** Consumption was incremented immediately after `startRun`, when
+   `delivered` was 0. Combined with (1), each re-pass re-charged for work already paid for and not yet
+   received.
+3. **Progress never chained.** The re-enqueue condition required at least one result in the current
+   pass, which on the batch path is always zero, so a chunk job could never enqueue its successor.
+   Progress depended entirely on the periodic sync happening to re-enqueue.
+
+The rule, on both paths:
+
+- **A pull request is eligible only when it has no unresolved claim.** Dispatch writes a `pending` row
+  with `run_id` and `dispatched_at` (D5) in the same transaction that submits, and `listEligible`
+  excludes `pending`. A claim older than `INSIGHT_RUN_TTL` is reclaimed to eligible — a batch that never
+  returns must not strand its pull requests permanently, which is the failure mode D5's "degrade to
+  absence" already commits to.
+- **Consumption is incremented when a result is written, not when a request is sent**, and by the
+  provider's reported usage where the adapter exposes it, falling back to the estimate where it does
+  not. The estimate seeds the *gate*; usage settles the *ledger*. A run that is submitted and never
+  collected therefore costs the ledger nothing, which is correct: it also produced nothing.
+- **Progress is measured by what the pass dispatched, not by what it received.** A chunk re-enqueues
+  when it dispatched a full chunk and the gate did not pause it — a condition both paths can satisfy.
+
+**The gate itself moves to `src/ai/`**, which R6 already listed among the parts to extract and which
+the implementation left in each feature. Classification carries the identical defect and a worse
+variant of it — it charges the full eligible-count estimate rather than the number of requests actually
+built, so a pull request dropped while assembling the chunk is billed anyway. One gate, two callers.
+
+*Alternative rejected:* a separate `insight_runs` table keyed by `run_id`. It is the more normalized
+model and would carry per-run provider metadata cleanly, but it makes the eligibility query a join
+against an outer-joined table to prove absence, where a `status <> 'pending'` filter on a row that must
+be consulted anyway is an index predicate. The claim belongs with the thing claimed.
+
+*Alternative rejected:* reconciling spend by reading the batch's own usage at collect time only. It is
+more accurate on the batch path but leaves the sync path — the OpenLLM default — with no ledger at all
+until a batch concept it does not have. Charging per delivered result is the one rule both paths share.
+
+### D12: Insights are generated on request, not swept — the trigger is a person, not a timer
+
+*Added during implementation, alongside D11 and for the same reason.* D8 assumed the useful unit of
+work is "every pull request without an insight," swept automatically once a workspace turns the feature
+on. Attempting that against a real workspace showed the assumption is wrong on two counts: it makes the
+spend bound a *backlog* budget — which a 500c bound cannot cover and which pauses the whole feature when
+it runs out — and it spends on hundreds of pull requests nobody will look at to produce a glance value
+for the handful someone will.
+
+**A pull request is analyzed because someone asked for it.** Each row in the pull request list without
+an insight carries an `AI Analyze` control. Clicking it does not call a model:
+
+```
+click ──▶ server action ──▶ enqueue job ──▶ return            (no model in the request path)
+                                  │           row renders "pending"
+                                  ▼
+                           drain ──▶ diff (D7) ──▶ model ──▶ result lands ──▶ row renders the insight
+```
+
+This is D1 unchanged and restated: no AI call in a request path, no viewer waiting on a model, no
+generation triggered by a page render. What changes is *selection* — which pull requests become
+requests at all — not execution. The distinction matters: an on-demand **execution** surface was
+correctly a non-goal, and remains one. An on-demand **selection** surface was conflated with it.
+
+**Consequences:**
+
+- **The automatic sweep is removed.** The workspace setting stops being a start button and becomes a
+  permission gate: *insights are allowed here*. With it off, no control appears and nothing is
+  enqueued. With it on, still nothing is generated until someone clicks. D8's chunk job survives as the
+  mechanism a click feeds — a job may still carry several pull requests, and the spend gate, priority,
+  and drain budget reasoning are unchanged — but nothing enqueues it on a timer.
+- **The spend bound stops being a throughput limit and becomes a genuine ceiling.** Under a sweep the
+  bound is hit in normal operation, so "paused" is the steady state and carries no signal. Under
+  demand it is reached only by abnormal use, so reaching it means something and is worth surfacing.
+- **The `pending` row from D11 is what makes the control idempotent.** Two clicks, or two people
+  clicking the same row, produce one run: the first writes the claim, the second finds it and returns.
+  Without D11 a button is a double-charge waiting for an impatient user.
+- **A backlog is still reachable, deliberately.** Bulk analysis is a filter plus repeated intent, not a
+  background process. This is a trade — analyzing thirty pull requests means thirty clicks — accepted
+  because the alternative is what wedged the feature, and because a header-level "analyze everything
+  shown" can be added later against this same server action with no schema or spec change.
+
+*Alternative rejected:* keeping the sweep and adding the control as a queue-jump. It preserves the
+spend model that failed and leaves two ways for work to be selected, each with its own idea of what the
+bound means.
+
+### D10 amended: the browser can now spend budget, within named bounds
+
+D12 introduces a client-reachable path to provider spend, which D10 as originally written asserted did
+not exist. The claim was too strong; the property it protected is real and is preserved by bounding the
+path rather than forbidding it. Any workspace member who can read a repository may trigger analysis of
+a pull request in it — the person reading the list is the person who wants the glance, and routing that
+through an owner would defeat the feature — under four bounds:
+
+| Bound | Effect |
+| --- | --- |
+| The target must be an existing pull request the caller can read | No arbitrary text reaches the provider. The tracker is not an open model relay — the *only* content that can ever be sent is a diff already in scope for that member. |
+| The workspace spend gate (D11) | A click cannot exceed the bound. When it would, the action reports the pause rather than enqueuing. |
+| The `pending` claim (D11) | Repeated clicks on one pull request cost once. |
+| A per-member rate limit on enqueues | One member cannot loop the control to drain the period bound. |
+
+Authorization is re-checked server-side in the action, as with the complexity override (D10). The
+browser still holds no credential, knows no endpoint, and sees no provider identity: it sends a pull
+request id and receives nothing but a re-rendered row.
+
 ## Risks / Trade-offs
 
 - **[R1] An OpenLLM gateway may not support `response_format: json_schema`.** → The adapter probes
@@ -319,7 +469,10 @@ The provider seam is server-only, and nothing about it is reachable from the cli
   than the classification prompt.** → Off by default, per-workspace spend bound checked before each
   chunk, and the D7 byte caps bound the worst case per pull request at ~128 KB of diff. The
   owner-facing settings surface shows both features' consumption. `ESTIMATED_CENTS_PER_INSIGHT` must
-  be set well above the classification estimate to reflect this.
+  be set well above the classification estimate to reflect this. **A bound is only as good as the
+  ledger it reads:** per D11 consumption counts delivered results at reported usage, because a bound
+  compared against a count of requests-ever-sent multiplied by a guess is not a spend bound — it is a
+  request quota wearing a currency symbol, and it will pause a workspace that has spent nothing.
 - **[R4] The synchronous path costs roughly twice the batch path per token.** → Accepted: it is the
   price of the company's standard gateway. The Anthropic batch path stays available and is what a
   cost-sensitive deployment selects.
@@ -348,6 +501,23 @@ The provider seam is server-only, and nothing about it is reachable from the cli
   a test asserts the description of a deliberately buggy fixture contains no such claim. The
   constraint is structural, not stylistic — but it is a constraint on *our* prompt, and it should be
   re-checked whenever that prompt changes.
+- **[R10] D12 gives a browser a path to spend the deployment's AI budget**, which D10 originally
+  asserted did not exist. → Bounded by the four constraints tabulated under "D10 amended": the target
+  must be a pull request the caller can already read (so no arbitrary text reaches the provider), the
+  workspace spend gate refuses rather than enqueues, the `pending` claim collapses repeat clicks, and a
+  per-member enqueue rate limit prevents a loop from draining the period bound. The residual risk is a
+  member deliberately clicking many distinct pull requests, which is bounded by the workspace bound and
+  visible in consumption — the same exposure an owner already accepts by enabling the feature.
+- **[R11] Demand-driven generation makes the complexity distribution a self-selected sample.** → Under
+  a sweep the chart aggregated every pull request; under D12 it aggregates the ones somebody chose to
+  analyze, and people click on what looks interesting. The chart therefore describes *the pull requests
+  someone asked about*, not the workspace's work. D9 already reports `withoutInsight` per bucket rather
+  than silently normalizing over what is present, which is what keeps this honest rather than
+  misleading — but the count is now the dominant term, not a footnote, and the surface must read as
+  "12 of 240 analyzed" rather than as a distribution with a caveat. **This is the one place where
+  removing the sweep genuinely costs something**, and it is worth revisiting if the distribution proves
+  to be the feature people want: a per-repository or per-period "analyze everything here" action would
+  restore a representative sample without restoring an unbounded background sweep.
 
 ## Migration Plan
 
@@ -370,15 +540,33 @@ The provider seam is server-only, and nothing about it is reachable from the cli
    a sample of descriptions and scores against the pull requests by hand — checking both that the
    scores are sensible and that no description strays into review — before enabling more.
 
+   *Attempted, failed, and the reason is why D11 and D12 exist.* Run against the Anthropic provider it
+   produced 0 insights, 0 failures, and 380c of a 500c bound consumed, then paused permanently: the
+   batch path charged at dispatch, re-submitted the same pull requests because nothing marked them in
+   flight, and the all-or-nothing gate then refused a chunk it had headroom for. This step is retried
+   after step 9, and remains the acceptance gate for the change.
+
+9. Spend accounting, in-flight tracking, and the request-driven trigger (D11, D12): the `pending`
+   status and its TTL reclaim, the shared affordable-prefix gate in `src/ai/` with usage
+   reconciliation and a period reset, batch-path progress accounting, removal of the automatic sweep,
+   and the per-row `AI Analyze` control with its authorization and rate limit. Classification moves
+   onto the same gate. Verifiable before step 8 is retried: every part except the control is testable
+   with a fake provider and no network.
+
 **Rollback:** set `AI_PROVIDER` unset — both features report unconfigured and stop calling out, with
 every deterministic surface untouched. Full removal is `DROP TABLE pr_insights,
 workspace_insight_settings`, which by D5 cannot affect any other number.
 
 ## Open Questions
 
-- The per-item cost estimate for OpenLLM (`ESTIMATED_CENTS_PER_INSIGHT`) is a guess until the
-  gateway's pricing and the real average diff size are known. It only sets when the spend bound
-  trips, so a wrong value pauses work early or late, and correcting it is a constant change.
+- ~~The per-item cost estimate for OpenLLM (`ESTIMATED_CENTS_PER_INSIGHT`) is a guess until the
+  gateway's pricing and the real average diff size are known.~~ **Resolved by D11.** The estimate
+  seeds the gate — what the system is willing to *start* — and reported provider usage settles the
+  ledger. A wrong estimate now only makes the gate admit slightly too many or too few items per pass;
+  it can no longer misreport what a workspace has spent.
+- The spend period is declared per period but `spend_period_start` is never compared to now, making
+  the bound effectively a lifetime bound with no reset path. Whether the period should be calendar
+  monthly, a rolling 30 days, or deployment-configurable is open; D11 requires only that it reset.
 - Whether the complexity distribution belongs on the team view, the personal view, or both. Step 6
   builds it on the team view, where the work mix already lives; adding the personal view later needs
   no spec or schema change.

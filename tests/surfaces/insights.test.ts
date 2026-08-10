@@ -27,7 +27,14 @@ import { listPullRequests } from '../../src/analysis/aggregate';
 import { ComplexityView } from '../../src/ui/metric-charts';
 import { UNAVAILABLE } from '../../src/ui/format';
 import type { ComplexityBucket } from '../../src/analysis/series';
-import { overrideComplexity, recordInsight, listEligible } from '../../src/insights/store';
+import {
+  claimInsights,
+  insightState,
+  listEligible,
+  overrideComplexity,
+  recordInsight,
+  saveInsightSettings,
+} from '../../src/insights/store';
 import { AccessDeniedError } from '../../src/auth/access';
 
 const db = databaseFixture();
@@ -159,6 +166,59 @@ describe('the pull request list row', () => {
       complexityCorrected: true,
     });
   });
+
+  /**
+   * *Pending* is a dispatched run, not a backlog position (design D12). Under the sweep the row
+   * said pending for every pull request the feature had not reached yet; under a request-driven
+   * trigger that claim is simply false for the ones nobody asked about.
+   */
+  it('reads as pending only once a run has been dispatched for it', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedPr(workspaceId, repositoryId, author.id);
+    const scope = {
+      period: { start: BASE_TIME, end: at(24), label: 'a day' },
+      repositoryIds: [repositoryId],
+    };
+
+    const [before] = await listPullRequests(workspaceScope(db(), workspaceId), scope, {});
+    expect(before!.insightStatus).toBeNull();
+
+    const [input] = await listEligible(db(), workspaceId);
+    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+
+    const [after] = await listPullRequests(workspaceScope(db(), workspaceId), scope, {});
+    expect(after!.insightStatus).toBe('pending');
+    // A claim is not a result: no score is shown for it, and none is invented.
+    expect(after!.complexityBand).toBeNull();
+  });
+});
+
+/**
+ * Which states the analyze control appears in (spec: analytics-dashboard "A viewer can request
+ * analysis of a pull request from the list").
+ */
+describe('the analyze control', () => {
+  it('is offered where insights are permitted and withheld where they are not', async () => {
+    const { workspaceId } = await scenario();
+
+    // Nothing configured for this deployment: no control, whatever the workspace says.
+    expect((await insightState(db(), workspaceId)).canRequest).toBe(false);
+
+    await saveInsightSettings(db(), workspaceId, { enabled: true });
+    expect((await insightState(db(), workspaceId)).canRequest).toBe(false);
+  });
+
+  it('appears only on rows with no insight and none in flight', async () => {
+    const { readFileSync } = await import('node:fs');
+    const page = readFileSync('app/w/[workspaceId]/pulls/page.tsx', 'utf8');
+
+    // The condition, read from the source: permitted, not pending, and no band.
+    expect(page).toMatch(/canRequest && !pending && pullRequest\.complexityBand === null/);
+    expect(page).toMatch(/AI Analyze/);
+    // And a page render never generates anything: the control posts to an action, it is not a
+    // side effect of rendering (design D1).
+    expect(page).not.toMatch(/generateInsights|requestInsight\(/);
+  });
 });
 
 describe('the band filter', () => {
@@ -273,8 +333,12 @@ describe('the distribution chart', () => {
       ComplexityView({ buckets, availability: 'running', drillThrough: '/w/x/pulls?period=30' }),
     );
 
-    // 2 + 3 across the two buckets.
-    expect(markup).toContain('5 pull request(s) in this period have no insight');
+    // 4 analyzed of 9 merged across the two buckets, stated as a sample rather than as a
+    // distribution with a caveat (design R11, spec: "Most of a bucket has no insight").
+    expect(markup).toContain('4 of 9 merged pull request(s) in this period analyzed');
+    expect(markup).toContain('Too few to describe the period');
+    // And per bucket, so a bucket analyzed 4 of 6 is distinguishable from one analyzed 0 of 3.
+    expect(markup).toContain('Analyzed per bucket');
     expect(markup).toContain('not review feedback');
   });
 
@@ -331,8 +395,9 @@ describe('the owner-only correction', () => {
     const action = readFileSync('app/w/[workspaceId]/settings/actions.ts', 'utf8');
     expect(action).toMatch(/overrideComplexityAction[\s\S]*requireOwner: true/);
     expect(action).toMatch(/toggleInsightsAction[\s\S]*requireOwner\(workspaceId\)/);
-    // Enabling starts the work rather than waiting for the next scheduled sweep.
-    expect(action).toMatch(/toggleInsightsAction[\s\S]*workspace\.generate_insights/);
+    // Enabling permits generation; it does not start it. The toggle enqueues nothing at all
+    // (design D12, spec: "Insights are enabled for a workspace").
+    expect(action).not.toMatch(/workspace\.generate_insights/);
     expect(action).toMatch(/toggleClassificationAction[\s\S]*workspace\.classify_pull_requests/);
     expect(AccessDeniedError).toBeTruthy();
 

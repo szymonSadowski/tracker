@@ -158,4 +158,60 @@
 - [ ] 7.4 Enable insights on one workspace against OpenLLM over a bounded backlog with a spend bound
       set, then hand-check a sample against the pull requests — that scores are sensible, that no
       description strays into review, and what the `diff_truncated` rate is — before enabling more
-      (design migration step 8)
+      (design migration step 8). **Attempted and failed** — 0 insights, 0 failures, 380c of a 500c
+      bound consumed, then paused permanently. Blocked on section 8, which exists because of it;
+      retry after 8.13
+
+## 8. Spend accounting, in-flight tracking, and the request-driven trigger
+
+*Added after 7.4 failed. Root cause: spend and progress were accounted at dispatch, which is
+completion only on the synchronous provider (design D11); and sweeping the backlog was the wrong unit
+of work (design D12).*
+
+- [x] 8.1 Migration `0020_insight_runs.sql`: add `pending` to the `pr_insights` status check, add
+      `run_id` and `dispatched_at`, add the spend period columns needed for a reset. Confirm the
+      existing `CHECK ((status = 'insighted') = (complexity_score IS NOT NULL))` still holds for a
+      pending row, and that `DROP TABLE` remains the whole rollback (design D5)
+- [x] 8.2 Extract the spend gate to `src/ai/spend.ts` as design R6 already specified: takes eligible
+      count, estimate, consumed, and bound; returns the affordable prefix length; pauses only when
+      that prefix is empty (design D8 as amended)
+- [x] 8.3 Charge on delivery, not dispatch: increment consumption where a result is written, and
+      remove the post-`startRun` increment from both `src/insights/service.ts` and
+      `src/classification/service.ts`
+- [x] 8.4 Report provider usage from both adapters where available, and reconcile recorded spend
+      against it, falling back to the estimate only where the provider reports none (design D11)
+- [x] 8.5 Reset consumption when a spend period elapses — `spend_period_start` is currently written
+      and read but never compared to now, making the bound a lifetime bound with no reset path
+- [x] 8.6 Write the `pending` claim with `run_id` and `dispatched_at` in the transaction that
+      dispatches, exclude pending rows from `listEligible`, and reclaim a claim older than
+      `INSIGHT_RUN_TTL` back to eligible
+- [x] 8.7 Fix batch-path progress accounting: the re-enqueue condition currently requires a delivered
+      result in the current pass, which on a batch provider is always zero, so a chunk can never
+      enqueue its successor. Measure progress by what the pass dispatched
+- [x] 8.8 Fix `writer` silently dropping results whose pull request is no longer in the eligible map
+      — a paid-for result must be stored or recorded as failed, never discarded
+- [x] 8.9 Remove the automatic sweep: the scheduler no longer enqueues `workspace.generate_insights`,
+      and the workspace toggle becomes a permission gate rather than a start button (design D12).
+      Revises 5.6 and 6.6
+- [x] 8.10 Add the analyze server action: re-check read access server-side, refuse when insights are
+      off or unconfigured, refuse when the spend bound leaves no room and say so, collapse a request
+      for a pull request already in flight, and rate limit per member (design D10 as amended)
+- [x] 8.11 Add the per-row `AI Analyze` control to `app/w/[workspaceId]/pulls/page.tsx`, shown only on
+      entries with no insight and none in flight, absent when insights are off or unconfigured, with
+      the row reading pending after activation. Revises 6.3
+- [x] 8.12 Restate the complexity distribution as a sample: show how many of each bucket's merged pull
+      requests the shares are computed over, and do not present the shares as describing the bucket as
+      a whole when few are analyzed (design R11). Revises 6.5
+- [x] 8.13 Move classification onto the shared gate, fixing the worse variant it carries — it charges
+      the full eligible-count estimate rather than the number of requests actually built, so a pull
+      request dropped while assembling a chunk is billed anyway
+- [x] 8.14 Tests: affordable-prefix gate at a partial bound; spend unchanged by a dispatch that never
+      delivers; spend reconciled against reported usage; period reset unpausing a bounded workspace;
+      a pending row excluded from eligibility and reclaimed after its TTL; a batch chunk enqueueing
+      its successor; a result for a no-longer-eligible pull request still stored; the action refused
+      for a non-reader, when off, when unconfigured, when over bound, and when rate limited; a second
+      request for an in-flight pull request costing nothing; and the settings toggle enqueueing
+      nothing on its own
+- [x] 8.15 Update `docs/architecture.md` and `docs/deploy.md`: insights are requested rather than
+      swept, what the spend bound now means, and that members can trigger spend within the bounds
+      tabulated under design D10 as amended

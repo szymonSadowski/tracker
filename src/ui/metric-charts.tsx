@@ -531,9 +531,7 @@ export function ComplexityView({
     label: bucket.label,
     // Absent, not zero, when the bucket has nothing insighted.
     value: bucket.shares === null ? null : (bucket.shares[band] ?? 0),
-    href: drillThrough
-      ? `${bucketHref(drillThrough, bucket)}&complexity=${band}`
-      : undefined,
+    href: drillThrough ? `${bucketHref(drillThrough, bucket)}&complexity=${band}` : undefined,
   });
 
   // Ordered low → high from the axis upwards, so the stack reads in the order the bands do.
@@ -544,29 +542,73 @@ export function ComplexityView({
 
   const withoutInsight = buckets.reduce((sum, bucket) => sum + bucket.withoutInsight, 0);
   const insighted = buckets.reduce((sum, bucket) => sum + bucket.insighted, 0);
+  const total = insighted + withoutInsight;
+  /**
+   * Whether the sample is thin enough that the shares should not be read as describing the period.
+   * Half is a judgement, not a threshold with a derivation — what matters is that the surface stops
+   * short of a claim the data does not support (design R11).
+   */
+  const thin = total > 0 && insighted * 2 < total;
 
   return (
-    <StackedBarChart
-      title="Complexity (share)"
-      description="Merged pull requests by complexity band per bucket, as judged from the change's contents."
-      series={series}
-      format={formatShare}
-      max={1}
-      note={
-        <>
-          Over {insighted} pull request(s) with an insight.{' '}
-          {withoutInsight > 0 ? (
-            // The distribution is computed over the insighted subset, with the size of what it
-            // excludes stated (spec: "Part of a bucket has no insight").
-            <>
-              {withoutInsight} pull request(s) in this period have no insight and are excluded from
-              the shares.
-            </>
-          ) : null}{' '}
-          A generated summary of each change, not review feedback.
-        </>
-      }
-    />
+    <>
+      <StackedBarChart
+        title="Complexity (share)"
+        description="Complexity bands among the merged pull requests someone asked to analyze."
+        series={series}
+        format={formatShare}
+        max={1}
+        note={
+          <>
+            {/*
+            A sample, and named as one. Insights are generated on request rather than swept
+            (design D12), so this aggregates the pull requests somebody chose to analyze — and
+            people click on what looks interesting. The count is the dominant term here, not a
+            footnote: "12 of 240 analyzed" is the honest reading, and a distribution with a caveat
+            is not (design R11, spec: "Most of a bucket has no insight").
+          */}
+            {insighted} of {total} merged pull request(s) in this period analyzed.{' '}
+            {thin ? (
+              <>
+                Too few to describe the period: these shares are the analyzed pull requests only,
+                not the work as a whole.{' '}
+              </>
+            ) : (
+              <>
+                Analysis is requested per pull request, so this describes the ones someone asked
+                about rather than every merge.{' '}
+              </>
+            )}
+            A generated summary of each change, not review feedback.
+          </>
+        }
+      />
+      {/*
+        The sample size per bucket, beside the shares rather than only in aggregate. A bucket where
+        two of forty pull requests were analyzed produces a share chart that looks exactly like one
+        where forty of forty were, and only this table tells them apart (spec: "A viewer opens the
+        complexity distribution", design R11).
+      */}
+      <table className="chart-sample">
+        <caption>Analyzed per bucket</caption>
+        <thead>
+          <tr>
+            <th>Bucket</th>
+            <th className="numeric">Analyzed</th>
+            <th className="numeric">Merged</th>
+          </tr>
+        </thead>
+        <tbody>
+          {buckets.map((bucket) => (
+            <tr key={bucket.label}>
+              <td>{bucket.label}</td>
+              <td className="numeric">{bucket.insighted}</td>
+              <td className="numeric">{bucket.insighted + bucket.withoutInsight}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
   );
 }
 

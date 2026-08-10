@@ -74,16 +74,24 @@ export class AnthropicProvider implements BatchAiProvider {
         });
         continue;
       }
+      // What this request actually consumed, so the ledger settles against reported usage rather
+      // than against the estimate that seeded the gate (design D11).
+      const reported = entry.result.message.usage;
+      const usage = reported
+        ? { inputTokens: reported.input_tokens, outputTokens: reported.output_tokens }
+        : undefined;
+
       const block = entry.result.message.content.find((item) => item.type === 'text');
       if (!block || block.type !== 'text') {
         outcomes.push({
           customId: entry.custom_id,
           status: 'failed',
           reason: 'Model returned no text content',
+          usage,
         });
         continue;
       }
-      outcomes.push(parseJsonOutput(entry.custom_id, block.text));
+      outcomes.push(parseJsonOutput(entry.custom_id, block.text, usage));
     }
     return outcomes;
   }

@@ -24,6 +24,8 @@ import {
 
 interface ChatCompletionResponse {
   choices?: { message?: { content?: string | null } }[];
+  /** OpenAI's shape; gateways that implement it report here, and many report nothing at all. */
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
 }
 
 /** Statuses worth another attempt. Anything else is a per-item failure, not a retry loop. */
@@ -195,11 +197,22 @@ export class OpenAiCompatibleProvider implements SyncAiProvider {
     } catch {
       return { customId, status: 'failed', reason: 'Provider response was not valid JSON' };
     }
+    // Reported where the gateway reports it; absent otherwise, which the ledger reads as "fall
+    // back to the estimate" rather than as free (design D11).
+    const reported = payload.usage;
+    const usage =
+      reported && (reported.prompt_tokens !== undefined || reported.completion_tokens !== undefined)
+        ? {
+            inputTokens: reported.prompt_tokens ?? 0,
+            outputTokens: reported.completion_tokens ?? 0,
+          }
+        : undefined;
+
     const content = payload.choices?.[0]?.message?.content;
     if (typeof content !== 'string' || content.trim() === '') {
-      return { customId, status: 'failed', reason: 'Model returned no text content' };
+      return { customId, status: 'failed', reason: 'Model returned no text content', usage };
     }
-    return parseJsonOutput(customId, content);
+    return parseJsonOutput(customId, content, usage);
   }
 }
 

@@ -19,7 +19,7 @@ entry with no insight SHALL show its complexity and description as unavailable.
 
 #### Scenario: An entry is awaiting its insight
 
-- **WHEN** insights are enabled and a pull request is eligible but has not been processed yet
+- **WHEN** insights are enabled and a pull request's analysis has been requested but not yet completed
 - **THEN** its complexity and description are shown as pending, distinctly from unavailable
 - **AND** opening the list does not cause its insight to be generated
 
@@ -34,6 +34,40 @@ entry with no insight SHALL show its complexity and description as unavailable.
 - **WHEN** a workspace has insights turned off, or no model provider is configured
 - **THEN** the list states which of the two applies and how to resolve it
 - **AND** every other column and filter continues to work
+
+### Requirement: A viewer can request analysis of a pull request from the list
+
+The system SHALL offer, on each pull request entry that has no insight and none in flight, a control
+that requests analysis of that pull request. The control SHALL return without waiting on the model, and
+the entry SHALL then read as pending. The control SHALL NOT appear where insights are off for the
+workspace or no provider is configured.
+
+#### Scenario: A viewer requests analysis
+
+- **WHEN** a viewer activates the analyze control on a pull request without an insight
+- **THEN** the entry reads as pending without the page waiting on a model
+- **AND** the insight appears on that entry once it has been generated
+
+#### Scenario: A viewer requests analysis of a pull request already in flight
+
+- **WHEN** a viewer activates the analyze control on an entry whose analysis is already in flight
+- **THEN** the entry continues to read as pending and no additional analysis is started
+
+#### Scenario: The workspace spend bound is reached
+
+- **WHEN** a viewer requests analysis and the workspace's spend bound leaves no room for it
+- **THEN** the viewer is told the bound was reached rather than the entry silently staying unanalyzed
+- **AND** no provider call is made and no diff is retrieved
+
+#### Scenario: Insights are off or unconfigured
+
+- **WHEN** a workspace has insights turned off, or no model provider is configured
+- **THEN** no analyze control is offered on any entry
+
+#### Scenario: A viewer without read access
+
+- **WHEN** a request to analyze names a pull request the viewer cannot read
+- **THEN** it is refused server-side regardless of what the browser sent
 
 ### Requirement: A pull request's full description and rationale are available on demand
 
@@ -65,18 +99,27 @@ available from its entry, and SHALL indicate when a score was corrected by a wor
 
 The system SHALL present the distribution of complexity bands across merged pull requests per period
 bucket, SHALL report how many pull requests in each bucket have no insight, and SHALL let a viewer
-drill into the pull requests behind any band in any bucket.
+drill into the pull requests behind any band in any bucket. Because insights are generated on request
+rather than swept, the distribution describes the pull requests someone chose to analyze; the surface
+SHALL state how many of the bucket's pull requests that is, rather than presenting the shares as
+describing all of them.
 
 #### Scenario: A viewer opens the complexity distribution
 
 - **WHEN** a viewer opens the complexity distribution for a team over a quarter
 - **THEN** they see the share of merged pull requests in each complexity band per bucket
+- **AND** they see how many of the bucket's merged pull requests those shares are computed over
 
 #### Scenario: Part of a bucket has no insight
 
 - **WHEN** some merged pull requests in a bucket have no insight
 - **THEN** the distribution is computed over the pull requests that do
 - **AND** the bucket reports how many have none
+
+#### Scenario: Most of a bucket has no insight
+
+- **WHEN** the analyzed pull requests are a small share of a bucket's merged pull requests
+- **THEN** the bucket does not present its shares as describing the bucket's work as a whole
 
 #### Scenario: A bucket has no insights at all
 

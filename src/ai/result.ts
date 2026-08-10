@@ -6,7 +6,7 @@
  * which is why this lives below the feature layer and takes the feature's validator as an
  * argument. Nothing in this module coerces.
  */
-import type { AiOutcome } from './provider';
+import type { AiOutcome, AiUsage } from './provider';
 
 /**
  * A feature's reading of a raw model payload: either the value it wanted, or the reason the
@@ -15,18 +15,23 @@ import type { AiOutcome } from './provider';
  */
 export type AiValidator<T> = (raw: unknown) => { ok: true; value: T } | { ok: false; reason: string };
 
-/** Parse a model's text output. A payload that is not JSON is a failure, never a guess. */
-export function parseJsonOutput(customId: string, text: string): AiOutcome {
+/**
+ * Parse a model's text output. A payload that is not JSON is a failure, never a guess.
+ *
+ * Usage rides along on every outcome, success or not: a request the model answered badly still
+ * consumed tokens, and the ledger charges for work delivered rather than work liked (design D11).
+ */
+export function parseJsonOutput(customId: string, text: string, usage?: AiUsage): AiOutcome {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { customId, status: 'failed', reason: 'Model output was not valid JSON' };
+    return { customId, status: 'failed', reason: 'Model output was not valid JSON', usage };
   }
   if (parsed === null || typeof parsed !== 'object') {
-    return { customId, status: 'failed', reason: 'Model returned no structured output' };
+    return { customId, status: 'failed', reason: 'Model returned no structured output', usage };
   }
-  return { customId, status: 'ok', value: parsed };
+  return { customId, status: 'ok', value: parsed, usage };
 }
 
 /**

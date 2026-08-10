@@ -117,6 +117,9 @@ browser bundle.
 | `AI_CLASSIFICATION_MODEL`, `AI_INSIGHTS_MODEL` | per-feature overrides |
 | `AI_REQUEST_TIMEOUT_MS`, `AI_MAX_CONCURRENCY`, `AI_MAX_RETRIES` | bounds on the synchronous path |
 | `AI_INSIGHT_SPEND_BOUND_CENTS` | insight spend bound per workspace per period; default `500`. Authoritative — no per-workspace value is consulted |
+| `AI_SPEND_PERIOD_DAYS` | how long a spend period lasts; default `30`. When it elapses consumption starts from nothing and a workspace paused by the previous bound can generate again |
+| `AI_INPUT_CENTS_PER_MTOK`, `AI_OUTPUT_CENTS_PER_MTOK` | what the provider charges, cents per million tokens; default `0`. Recorded spend is settled against reported usage using these, and falls back to the per-item estimate where they are unset or the provider reports nothing |
+| `AI_INSIGHT_REQUESTS_PER_MEMBER_PER_HOUR` | how many pull requests one member may send for analysis per hour; default `20` |
 
 **Unset is a supported state.** Both features report themselves unconfigured, no request is
 attempted, no job fails, and every deterministic metric is computed and displayed normally. Set but
@@ -142,15 +145,41 @@ customers' source code there.** On a company-internal gateway that is a differen
 a public API, and this is the variable where the difference is decided. Leaving insights off, or
 leaving `AI_PROVIDER` unset, transmits nothing.
 
-**Spend.** `AI_INSIGHT_SPEND_BOUND_CENTS` bounds each workspace's insight spend per period, and is
-checked *before* a chunk starts — reaching it pauses the run with a reason visible to owners rather
-than failing. It is a deployment setting rather than a per-workspace one on purpose: the operator
-knows what the provider costs, and the settings page deliberately offers owners only on and off.
+#### Insights are requested, not swept
 
-Size it against `ESTIMATED_CENTS_PER_INSIGHT` (`src/insights/service.ts`, currently 10) times the
-backlog. **A bound below one chunk's estimate pauses every run and produces nothing** — with a
-25-pull-request chunk the first pass alone estimates 250c. The insight prompt carries diff content
-and is far larger than the classification prompt, so do not size it from classification's spend.
+Turning insights on for a workspace **permits** generation; it does not start any. Nothing runs on
+a timer. A pull request is analyzed when a member uses the `AI Analyze` control on it in the pull
+request list, which enqueues a job and returns — no page render and no server action ever waits on
+a model.
+
+Any member who can read the repository may ask. That path to the deployment's AI budget is bounded
+four ways: the target must be a pull request the caller can already read, so no caller-supplied
+text can reach the provider; the spend gate refuses rather than enqueues; the in-flight claim makes
+repeat clicks on one row cost once; and `AI_INSIGHT_REQUESTS_PER_MEMBER_PER_HOUR` stops one member
+looping the control.
+
+**Spend.** `AI_INSIGHT_SPEND_BOUND_CENTS` bounds each workspace's insight spend per period. It is a
+deployment setting rather than a per-workspace one on purpose: the operator knows what the provider
+costs, and the settings page deliberately offers owners only on and off.
+
+Two things about how it is counted:
+
+- **Consumption is charged when a result is written, not when a request is sent**, at the usage the
+  provider reports where it reports it (`AI_*_CENTS_PER_MTOK`), and at
+  `ESTIMATED_CENTS_PER_INSIGHT` where it does not. Work dispatched to a batch provider and never
+  collected therefore costs nothing, which is correct — it also produced nothing.
+- **The gate takes the affordable prefix.** A workspace with twenty pull requests awaiting analysis
+  and headroom for twelve analyzes twelve; it pauses only when nothing at all is affordable, with a
+  reason visible to owners and on the pull request list.
+
+Size the bound against `ESTIMATED_CENTS_PER_INSIGHT` (`src/insights/service.ts`, currently 10)
+times the number of pull requests you expect people to *ask about* in a period — not against the
+backlog, which is no longer what gets analyzed. A bound below one item's estimate refuses every
+request. The insight prompt carries diff content and is far larger than the classification prompt,
+so do not size it from classification's spend.
+
+`AI_SPEND_PERIOD_DAYS` is what makes the bound resettable. Without a period the bound is a lifetime
+bound: a workspace that reached it would stay paused with no way back.
 
 ---
 
@@ -756,9 +785,12 @@ GitHub**. Nothing is purged today; a retention policy is an open question, so pl
   batch mechanism, so it costs roughly twice as much per token.
 - **Insights** are off by default per workspace and carry a much larger prompt than classification,
   because it includes diff content. Bounded at 128 KB of diff per pull request, content-hashed
-  against the commit oids so an unchanged pull request costs nothing, and paused before a chunk
-  starts when the workspace's spend bound would be exceeded. A prompt or model revision bump
-  re-fetches every diff from GitHub, so bump it deliberately.
+  against the commit oids so an unchanged pull request costs nothing, and gated against the
+  workspace's spend bound before any diff is fetched. They are generated only when a member asks
+  for a particular pull request, so spend follows attention rather than backlog size, and the bound
+  is a ceiling reached only by abnormal use rather than in normal operation. A prompt or model
+  revision bump makes stored insights stale but re-analyzes nothing on its own — someone has to ask
+  again, and each re-fetches its diff from GitHub.
 
 ---
 

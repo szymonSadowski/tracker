@@ -7,8 +7,7 @@ import {
 } from '../../classification/service';
 import { loadClassificationSettings } from '../../classification/store';
 import { resolveProvider } from '../../ai/resolve';
-import { collectInsights, generateInsights, INSIGHT_JOB_PRIORITY } from '../../insights/service';
-import { loadInsightSettings } from '../../insights/store';
+import { collectInsights, generateInsights } from '../../insights/service';
 import { enqueue } from '../queue';
 import { gitHubContextForWorkspace, tokenProvider } from '../../github/context';
 import { GitHubAuthError } from '../../github/http';
@@ -148,11 +147,16 @@ export const handlers: HandlerRegistry = {
     });
     const fillIns = await enqueueWorkspaceFileFillIn(ctx.db, ctx.workspaceId);
     /**
-     * Both AI features ride the same schedule, behind everything above and in their own order:
-     * classification (200), then insights (210). Each is enqueued only for a workspace that turned
-     * it on — off means no provider call at all, and for insights no diff is retrieved either
-     * (design D7). The dedupe key collapses a backlog into one pending job per workspace, so a
-     * schedule that fires while the previous run is still working adds nothing.
+     * Classification rides the same schedule, behind everything above, and only for a workspace
+     * that turned it on — off means no provider call at all. The dedupe key collapses a backlog
+     * into one pending job per workspace, so a schedule that fires while the previous run is still
+     * working adds nothing.
+     *
+     * **Insights are deliberately absent here.** Sweeping the backlog was the wrong unit of work:
+     * it made the spend bound a backlog budget, and it spent on hundreds of pull requests nobody
+     * would look at to produce a glance value for the handful someone would. A pull request is
+     * analyzed because a member asked for it (design D12, spec: "Insights are generated on
+     * request, never swept").
      */
     const classifications = (await loadClassificationSettings(ctx.db, ctx.workspaceId)).enabled
       ? await enqueue(ctx.db, {
@@ -163,21 +167,11 @@ export const handlers: HandlerRegistry = {
           priority: CLASSIFICATION_JOB_PRIORITY,
         })
       : undefined;
-    const insights = (await loadInsightSettings(ctx.db, ctx.workspaceId)).enabled
-      ? await enqueue(ctx.db, {
-          workspaceId: ctx.workspaceId,
-          type: 'workspace.generate_insights',
-          payload: {},
-          dedupeKey: `insights:${ctx.workspaceId}`,
-          priority: INSIGHT_JOB_PRIORITY,
-        })
-      : undefined;
     ctx.log('workspace syncs enqueued', {
       enqueued,
       commitSyncs,
       fillIns,
       classifications: classifications ? 1 : 0,
-      insights: insights ? 1 : 0,
     });
   },
 
@@ -233,17 +227,21 @@ export const handlers: HandlerRegistry = {
    * Insight generation runs below classification, which runs below ingestion. It is the only job
    * that sends source code anywhere, so every gate above it — the workspace switch, the spend
    * bound, the rate limit threshold — is checked before a diff is fetched (design D7, D8).
+   *
+   * It is enqueued by a member asking for a pull request to be analyzed, never by the schedule
+   * (design D12). The payload names what was asked about.
    */
   'workspace.generate_insights': async (ctx) => {
     const provider = resolveProvider('insights');
     if (!provider) return ctx.log('insights skipped', { reason: 'unconfigured' });
     await withInstallationHealth(ctx, async () => {
       const github = await gitHubContextForWorkspace(ctx.db, ctx.workspaceId);
-      const outcome = await generateInsights(ctx.db, ctx.workspaceId, {
-        provider,
-        rest: github.rest,
-        rateLimit: github.rateLimit,
-      });
+      const outcome = await generateInsights(
+        ctx.db,
+        ctx.workspaceId,
+        { provider, rest: github.rest, rateLimit: github.rateLimit },
+        { pullRequestIds: ctx.payload.pullRequestIds },
+      );
       ctx.log('insight run', { ...outcome, provider: provider.name, model: provider.model });
     });
   },
