@@ -31,8 +31,15 @@ export interface ClassificationFailure {
 
 export type ClassificationOutcome = ClassificationSuccess | ClassificationFailure;
 
-/** Tokens per request, generously bounded: the output is three short fields. */
-export const MAX_TOKENS_PER_CLASSIFICATION = 512;
+/**
+ * Tokens per request. The output is three short fields, but this is not a budget for the output
+ * alone: on models where adaptive thinking is on by default — Claude Sonnet 5 and Opus 5, unlike
+ * Haiku 4.5 — `max_tokens` caps thinking *and* response text together. Sized for the answer plus
+ * the reasoning that precedes it, because a ceiling that only fits the answer truncates it.
+ *
+ * It is a ceiling, not a spend: a model that does not think bills only what it generates.
+ */
+export const MAX_TOKENS_PER_CLASSIFICATION = 2048;
 
 export interface ClassificationValue {
   workType: WorkType;

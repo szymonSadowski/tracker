@@ -16,6 +16,7 @@ import {
   DEFAULT_ANTHROPIC_MODEL,
   providerState,
   resolveModel,
+  supportsEffort,
 } from '../../src/ai/config';
 import { resolveProvider } from '../../src/ai/resolve';
 import { OpenAiCompatibleProvider } from '../../src/ai/openai-compatible';
@@ -25,6 +26,11 @@ import { interpretResult, parseJsonOutput } from '../../src/ai/result';
 import { contentDigest } from '../../src/ai/hash';
 import type { AiOutcome, AiRequest, AiTask, BatchAiProvider } from '../../src/ai/provider';
 import { countJobs } from '../../src/jobs/queue';
+import {
+  classificationTask,
+  MAX_TOKENS_PER_CLASSIFICATION,
+} from '../../src/classification/provider';
+import { MAX_TOKENS_PER_INSIGHT } from '../../src/insights/service';
 
 const db = databaseFixture();
 
@@ -359,6 +365,75 @@ describe('the Anthropic adapter', () => {
       { customId: 'a', status: 'ok', value: { colour: 'blue' } },
       { customId: 'b', status: 'failed', reason: 'Batch request errored' },
     ]);
+  });
+});
+
+/**
+ * On Claude Sonnet 5 and Opus 5, omitting `thinking` runs adaptive thinking, and `max_tokens`
+ * bounds thinking and response text together. A budget sized for the answer alone truncates it.
+ */
+describe('token budgets leave room for thinking', () => {
+  it('gives both features more than their output needs', () => {
+    expect(MAX_TOKENS_PER_CLASSIFICATION).toBeGreaterThanOrEqual(2048);
+    // Judging a diff reasons more than picking from a closed taxonomy does.
+    expect(MAX_TOKENS_PER_INSIGHT).toBeGreaterThan(MAX_TOKENS_PER_CLASSIFICATION);
+  });
+
+  it('sends the budget through to the provider unchanged', async () => {
+    let sent: { max_tokens?: number } = {};
+    const client = {
+      messages: {
+        batches: {
+          create: async (body: { requests: { params: { max_tokens: number } }[] }) => {
+            sent = body.requests[0]!.params;
+            return { id: 'batch_1' };
+          },
+        },
+      },
+    };
+
+    await new AnthropicProvider('claude-sonnet-5', { client: client as never }).submit(
+      classificationTask('claude-sonnet-5'),
+      [{ customId: 'a', content: 'x' }],
+    );
+
+    expect(sent.max_tokens).toBe(MAX_TOKENS_PER_CLASSIFICATION);
+  });
+});
+
+describe('effort is sent only where it is accepted', () => {
+  async function submittedParams(model: string) {
+    const created: { requests: { params: { output_config: { effort?: string } } }[] }[] = [];
+    const client = {
+      messages: {
+        batches: {
+          create: async (body: unknown) => {
+            created.push(body as never);
+            return { id: 'batch_1' };
+          },
+        },
+      },
+    };
+    await new AnthropicProvider(model, { client: client as never }).submit(
+      { ...TASK, model, effort: 'low' },
+      [{ customId: 'a', content: 'x' }],
+    );
+    return created[0]!.requests[0]!.params.output_config;
+  }
+
+  it('sends it on a model that supports it', async () => {
+    expect(await submittedParams('claude-opus-5')).toMatchObject({ effort: 'low' });
+    expect(supportsEffort('claude-opus-5')).toBe(true);
+  });
+
+  it('drops it on the Haiku family, which returns a 400 for it', async () => {
+    const config = await submittedParams('claude-haiku-4-5');
+
+    expect(config).not.toHaveProperty('effort');
+    // The constrained output shape is unaffected — Haiku 4.5 supports structured outputs.
+    expect(config).toHaveProperty('format');
+    expect(supportsEffort('claude-haiku-4-5')).toBe(false);
+    expect(supportsEffort('claude-haiku-4-5-20251001')).toBe(false);
   });
 });
 

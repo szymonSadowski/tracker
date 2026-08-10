@@ -9,6 +9,7 @@
 import 'server-only';
 import Anthropic from '@anthropic-ai/sdk';
 import { parseJsonOutput } from './result';
+import { supportsEffort } from './config';
 import type { AiOutcome, AiRequest, AiTask, BatchAiProvider } from './provider';
 
 export class AnthropicProvider implements BatchAiProvider {
@@ -43,8 +44,11 @@ export class AnthropicProvider implements BatchAiProvider {
           ],
           // A schema-constrained output makes "the shape is fixed" the normal path rather than a
           // validation branch. The feature still validates: the transport is not trusted.
+          //
+          // Effort is sent only where it is accepted — the Haiku family returns a 400 for it, and
+          // a hint about thinking depth is not worth failing every request over.
           output_config: {
-            ...(task.effort ? { effort: task.effort } : {}),
+            ...(task.effort && supportsEffort(task.model) ? { effort: task.effort } : {}),
             format: { type: 'json_schema', schema: task.schema },
           },
           messages: [{ role: 'user', content: request.content }],

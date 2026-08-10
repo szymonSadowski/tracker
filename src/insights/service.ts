@@ -41,8 +41,15 @@ export const INSIGHT_BATCH_SIZE = 25;
  */
 export const ESTIMATED_CENTS_PER_INSIGHT = 10;
 
-/** Tokens per request: a sentence, a number, and a short rationale. */
-export const MAX_TOKENS_PER_INSIGHT = 512;
+/**
+ * Tokens per request. The output is a sentence, a number, and a short rationale — but on models
+ * where adaptive thinking is on by default (Claude Sonnet 5, Opus 5) `max_tokens` caps thinking
+ * *and* response text together, and judging complexity from a diff is exactly the kind of question
+ * that thinks before it answers. Larger than classification's for that reason.
+ *
+ * It is a ceiling, not a spend: a model that does not think bills only what it generates.
+ */
+export const MAX_TOKENS_PER_INSIGHT = 4096;
 
 export interface InsightValue {
   score: number;

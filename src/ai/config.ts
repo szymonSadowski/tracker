@@ -15,6 +15,19 @@ export type AiProviderName = (typeof AI_PROVIDERS)[number];
 /** Used when Anthropic is selected and no model is configured. */
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-opus-5';
 
+/**
+ * Models that reject `output_config.effort` outright rather than ignoring it.
+ *
+ * Effort arrived with the Opus 4.5 / Sonnet 4.6 generation; the Haiku and Sonnet 4.5 families
+ * return a 400 for it. A task's effort is a hint about how much thinking the question deserves —
+ * losing it costs a little quality, so it is dropped rather than allowed to fail every request.
+ */
+const REJECTS_EFFORT = [/^claude-haiku-/, /^claude-sonnet-4-5/];
+
+export function supportsEffort(model: string): boolean {
+  return !REJECTS_EFFORT.some((pattern) => pattern.test(model));
+}
+
 export class AiConfigurationError extends Error {
   constructor(message: string) {
     super(message);
