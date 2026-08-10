@@ -1,0 +1,89 @@
+## ADDED Requirements
+
+### Requirement: The pull request list presents complexity at a glance
+
+The system SHALL present, on each pull request entry in the list, its complexity band and a
+truncated form of its description, and SHALL let a viewer filter the list by complexity band. An
+entry with no insight SHALL show its complexity and description as unavailable.
+
+#### Scenario: A viewer scans the pull request list
+
+- **WHEN** a viewer opens the pull request list for a period in which insights exist
+- **THEN** each entry shows its complexity band and a truncated one-line description
+
+#### Scenario: An entry has no insight
+
+- **WHEN** a pull request in the list has no insight
+- **THEN** its complexity and description are shown as unavailable rather than as a default value
+- **AND** every other column for that entry is unaffected
+
+#### Scenario: An entry is awaiting its insight
+
+- **WHEN** insights are enabled and a pull request is eligible but has not been processed yet
+- **THEN** its complexity and description are shown as pending, distinctly from unavailable
+- **AND** opening the list does not cause its insight to be generated
+
+#### Scenario: A viewer filters by complexity
+
+- **WHEN** a viewer filters the list to high complexity
+- **THEN** the list contains exactly the pull requests whose stored complexity band is high
+- **AND** pull requests without an insight are excluded rather than treated as low
+
+#### Scenario: Insights are unavailable for the workspace
+
+- **WHEN** a workspace has insights turned off, or no model provider is configured
+- **THEN** the list states which of the two applies and how to resolve it
+- **AND** every other column and filter continues to work
+
+### Requirement: A pull request's full description and rationale are available on demand
+
+The system SHALL make a pull request's full description, complexity score, and score rationale
+available from its entry, and SHALL indicate when a score was corrected by a workspace owner.
+
+#### Scenario: A viewer expands a pull request
+
+- **WHEN** a viewer opens the detail for a pull request that has an insight
+- **THEN** they see the full description, the complexity score, and the rationale for that score
+
+#### Scenario: A score was corrected
+
+- **WHEN** a pull request's complexity score was corrected by a workspace owner
+- **THEN** the detail shows the corrected score and marks it as human-corrected
+
+#### Scenario: An insight was formed from a partial view
+
+- **WHEN** an insight was produced from part of the change rather than all of it
+- **THEN** the detail says so
+- **AND** the score is presented as formed from that partial view
+
+#### Scenario: A viewer expands a pull request without an insight
+
+- **WHEN** a viewer opens the detail for a pull request that has no insight
+- **THEN** the detail states that no insight is available and why, where the reason is known
+
+### Requirement: Complexity is presented as a distribution over time
+
+The system SHALL present the distribution of complexity bands across merged pull requests per period
+bucket, SHALL report how many pull requests in each bucket have no insight, and SHALL let a viewer
+drill into the pull requests behind any band in any bucket.
+
+#### Scenario: A viewer opens the complexity distribution
+
+- **WHEN** a viewer opens the complexity distribution for a team over a quarter
+- **THEN** they see the share of merged pull requests in each complexity band per bucket
+
+#### Scenario: Part of a bucket has no insight
+
+- **WHEN** some merged pull requests in a bucket have no insight
+- **THEN** the distribution is computed over the pull requests that do
+- **AND** the bucket reports how many have none
+
+#### Scenario: A bucket has no insights at all
+
+- **WHEN** no merged pull request in a bucket has an insight
+- **THEN** the bucket's distribution is absent rather than zero
+
+#### Scenario: A viewer drills into a band
+
+- **WHEN** a viewer selects the high complexity segment of a bucket
+- **THEN** they see exactly the pull requests in that bucket whose complexity band is high

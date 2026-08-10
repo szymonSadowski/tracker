@@ -24,7 +24,10 @@ import { workMixSeries } from '../../src/analysis/series';
 import {
   collectClassificationBatch,
   startClassificationBatch,
+  CLASSIFICATION_JOB_PRIORITY,
 } from '../../src/classification/service';
+import { FILL_IN_JOB_PRIORITY } from '../../src/ingest/file-fill-in';
+import { saveInsightSettings } from '../../src/insights/store';
 import {
   classificationState,
   correctClassification,
@@ -34,24 +37,37 @@ import {
 import { contentHash, type ClassificationInput } from '../../src/classification/model';
 import { pullRequestContent } from '../../src/classification/prompt';
 import { interpretResult } from '../../src/classification/provider';
+import { resolveProvider } from '../../src/ai/resolve';
+import { countJobs } from '../../src/jobs/queue';
+import { handlers } from '../../src/jobs/handlers';
 import type {
-  ClassificationOutcome,
-  ClassificationProvider,
-  ClassificationRequest,
-} from '../../src/classification/provider';
+  AiOutcome,
+  AiRequest,
+  AiTask,
+  BatchAiProvider,
+  SyncAiProvider,
+} from '../../src/ai/provider';
 
 const db = databaseFixture();
 
-/** A provider that records what it was asked and answers from a script. No network. */
-class FakeProvider implements ClassificationProvider {
-  submitted: ClassificationRequest[][] = [];
+/**
+ * A provider that records what it was asked and answers from a script. No network.
+ *
+ * It answers with raw model payloads rather than interpreted outcomes, because the point of the
+ * seam is that the *feature* decides what a payload means (design D2).
+ */
+class FakeProvider implements BatchAiProvider {
+  readonly kind = 'batch' as const;
+  readonly name = 'fake';
+  readonly model = 'fake-model';
+  submitted: AiRequest[][] = [];
   batches = 0;
   endedAfter = 0;
   private polls = 0;
 
-  constructor(private readonly answers: (customId: string) => ClassificationOutcome) {}
+  constructor(private readonly answers: (customId: string) => AiOutcome) {}
 
-  async submit(requests: readonly ClassificationRequest[]) {
+  async submit(_task: AiTask, requests: readonly AiRequest[]) {
     this.submitted.push([...requests]);
     this.batches++;
     return { batchId: `batch-${this.batches}` };
@@ -66,13 +82,28 @@ class FakeProvider implements ClassificationProvider {
   }
 }
 
+/** The same script over a provider with no batch mechanism (spec: ai-provider). */
+class FakeSyncProvider implements SyncAiProvider {
+  readonly kind = 'sync' as const;
+  readonly name = 'fake-sync';
+  readonly model = 'fake-model';
+  seen: AiRequest[] = [];
+
+  constructor(private readonly answers: (customId: string) => AiOutcome) {}
+
+  async run(_task: AiTask, requests: readonly AiRequest[], onItem: (o: AiOutcome) => Promise<void>) {
+    for (const request of requests) {
+      this.seen.push(request);
+      await onItem(this.answers(request.customId));
+    }
+  }
+}
+
 const classifiedAs = (workType: string, confidence = 0.9) =>
-  (customId: string): ClassificationOutcome => ({
+  (customId: string): AiOutcome => ({
     customId,
-    status: 'classified',
-    workType: workType as never,
-    confidence,
-    rationale: 'because',
+    status: 'ok',
+    value: { type: workType, confidence, rationale: 'because' },
   });
 
 async function scenario(options: { enabled?: boolean } = {}) {
@@ -187,7 +218,10 @@ describe('failure and absence', () => {
   it('leaves pull requests unclassified and eligible when the provider is unavailable', async () => {
     const { workspaceId, repositoryId, author } = await scenario();
     await seedClassifiablePullRequest(workspaceId, repositoryId, author.id);
-    const broken: ClassificationProvider = {
+    const broken: BatchAiProvider = {
+      kind: 'batch',
+      name: 'broken',
+      model: 'fake-model',
       submit: async () => {
         throw new Error('provider unreachable');
       },
@@ -237,6 +271,177 @@ describe('failure and absence', () => {
     // Every deterministic metric is exactly as it was.
     const after = await db().query('SELECT * FROM pr_analysis WHERE pull_request_id = $1', [pr.id]);
     expect(after.rows).toEqual(before.rows);
+  });
+});
+
+/**
+ * The checkpoint for the provider seam: classification is the feature that already has tests, and
+ * it must behave identically on a provider that batches and one that does not (spec: ai-provider
+ * "The same feature runs on both providers").
+ */
+describe('classification on a provider with no batch mechanism', () => {
+  it('stores results in the same shape a batch produces, with nothing left to collect', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedClassifiablePullRequest(workspaceId, repositoryId, author.id);
+    const provider = new FakeSyncProvider(classifiedAs('bug_fix'));
+
+    const outcome = await startClassificationBatch(db(), workspaceId, { provider });
+
+    expect(outcome.enqueued).toBe(1);
+    expect(outcome.classified).toBe(1);
+    // Nothing is outstanding: a sync run has written everything by the time it returns.
+    expect(outcome.batchId).toBeNull();
+    expect(
+      await countJobs(db(), { workspaceId, type: 'workspace.collect_classifications' }),
+    ).toBe(0);
+
+    const { rows } = await db().query<{ status: string; work_type: string; confidence: number }>(
+      'SELECT status, work_type, confidence FROM pr_classifications',
+    );
+    expect(rows[0]).toMatchObject({ status: 'classified', work_type: 'bug_fix' });
+    // And it is not eligible again, exactly as after a batch run.
+    expect(await listEligible(db(), workspaceId)).toHaveLength(0);
+  });
+
+  it('records a non-conforming answer as a failure without a fallback type', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedClassifiablePullRequest(workspaceId, repositoryId, author.id);
+    const provider = new FakeSyncProvider((customId) => ({
+      customId,
+      status: 'ok',
+      value: { type: 'performance', confidence: 0.99, rationale: 'x' },
+    }));
+
+    const outcome = await startClassificationBatch(db(), workspaceId, { provider });
+
+    expect(outcome.failed).toBe(1);
+    const { rows } = await db().query<{ status: string; work_type: string | null }>(
+      'SELECT status, work_type FROM pr_classifications',
+    );
+    expect(rows[0]).toEqual({ status: 'failed', work_type: null });
+  });
+
+  it('sends the same payload to both provider kinds, and no file contents to either', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedClassifiablePullRequest(workspaceId, repositoryId, author.id);
+    const sync = new FakeSyncProvider(classifiedAs('bug_fix'));
+    await startClassificationBatch(db(), workspaceId, { provider: sync });
+
+    await db().query('DELETE FROM pr_classifications');
+    const batch = new FakeProvider(classifiedAs('bug_fix'));
+    await startClassificationBatch(db(), workspaceId, { provider: batch });
+
+    expect(sync.seen).toEqual(batch.submitted[0]);
+    expect(sync.seen[0]!.content).not.toMatch(/^@@|^\+\+\+/m);
+  });
+});
+
+/**
+ * The schedule is what makes an enabled feature actually run. Both AI features ride
+ * `workspace.schedule_syncs`, behind ingestion, and neither is enqueued for a workspace that has
+ * not turned it on.
+ */
+describe('scheduling', () => {
+  async function schedule(workspaceId: string) {
+    await handlers['workspace.schedule_syncs']!({
+      db: db(),
+      workspaceId,
+      payload: {},
+      log: () => {},
+    } as never);
+  }
+
+  it('enqueues nothing for a workspace with both features off', async () => {
+    const workspace = await seedWorkspace(db());
+
+    await schedule(workspace.id);
+
+    expect(
+      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.classify_pull_requests' }),
+    ).toBe(0);
+    expect(
+      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.generate_insights' }),
+    ).toBe(0);
+  });
+
+  it('enqueues classification once it is on, at a priority behind ingestion', async () => {
+    const { workspaceId } = await scenario({ enabled: true });
+
+    await schedule(workspaceId);
+
+    expect(
+      await countJobs(db(), { workspaceId, type: 'workspace.classify_pull_requests' }),
+    ).toBe(1);
+    const { rows } = await db().query<{ priority: number }>(
+      "SELECT priority FROM jobs WHERE type = 'workspace.classify_pull_requests'",
+    );
+    expect(rows[0]!.priority).toBe(CLASSIFICATION_JOB_PRIORITY);
+    // Behind the file fill-in, which is itself behind incremental sync.
+    expect(rows[0]!.priority).toBeGreaterThan(FILL_IN_JOB_PRIORITY);
+  });
+
+  it('collapses a repeated schedule into one pending job', async () => {
+    const { workspaceId } = await scenario({ enabled: true });
+
+    await schedule(workspaceId);
+    await schedule(workspaceId);
+    await schedule(workspaceId);
+
+    expect(
+      await countJobs(db(), { workspaceId, type: 'workspace.classify_pull_requests' }),
+    ).toBe(1);
+  });
+
+  it('enqueues insights only for a workspace that turned them on, after classification', async () => {
+    const { workspaceId } = await scenario({ enabled: true });
+    await schedule(workspaceId);
+    expect(await countJobs(db(), { workspaceId, type: 'workspace.generate_insights' })).toBe(0);
+
+    await saveInsightSettings(db(), workspaceId, { enabled: true });
+    await schedule(workspaceId);
+
+    expect(await countJobs(db(), { workspaceId, type: 'workspace.generate_insights' })).toBe(1);
+    const { rows } = await db().query<{ type: string; priority: number }>(
+      `SELECT type, priority FROM jobs
+        WHERE type IN ('workspace.classify_pull_requests', 'workspace.generate_insights')
+        ORDER BY priority`,
+    );
+    // Insights run behind classification, which runs behind everything above it.
+    expect(rows.map((row) => row.type)).toEqual([
+      'workspace.classify_pull_requests',
+      'workspace.generate_insights',
+    ]);
+  });
+});
+
+describe('an unconfigured deployment', () => {
+  it('reports the provider as unconfigured, distinctly from off and from unavailable', async () => {
+    const { workspaceId } = await scenario({ enabled: true });
+
+    // No AI_PROVIDER is set anywhere in the test environment.
+    expect(resolveProvider('classification')).toBeNull();
+    const state = await classificationState(db(), workspaceId);
+    expect(state.availability).toBe('unconfigured');
+    expect(state.provider).toEqual({ state: 'unconfigured' });
+
+    const off = await scenario({ enabled: false });
+    expect((await classificationState(db(), off.workspaceId)).availability).toBe('unconfigured');
+  });
+
+  it('runs the job as a normal early return rather than a failure', async () => {
+    const workspace = await seedWorkspace(db());
+    await saveClassificationSettings(db(), workspace.id, { enabled: true });
+    const logged: unknown[] = [];
+
+    await handlers['workspace.classify_pull_requests']!({
+      db: db(),
+      workspaceId: workspace.id,
+      payload: {},
+      log: (message: string, fields?: unknown) => logged.push([message, fields]),
+    } as never);
+
+    expect(logged).toEqual([['classification skipped', { reason: 'unconfigured' }]]);
+    expect(await countJobs(db(), { workspaceId: workspace.id, state: 'failed' })).toBe(0);
   });
 });
 
@@ -407,10 +612,15 @@ describe('the provider dependency is confined to the worker', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('is imported by exactly one module in the classification layer', () => {
-    const importers = sourceFiles('src').filter((file) =>
-      /from '@anthropic-ai\/sdk'/.test(readFileSync(file, 'utf8')),
+  /**
+   * The SDK moved below the classification layer when the provider seam was introduced: the
+   * classification modules no longer name a vendor at all, which is the property that lets the
+   * same code run on the OpenAI-compatible gateway (design D2).
+   */
+  it('is imported by no module in the classification layer', () => {
+    const importers = sourceFiles('src/classification').filter((file) =>
+      /@anthropic-ai\/sdk/.test(readFileSync(file, 'utf8')),
     );
-    expect(importers).toEqual(['src/classification/provider.ts']);
+    expect(importers).toEqual([]);
   });
 });

@@ -7,9 +7,10 @@
  * and size number exactly as it was.
  */
 import type { Queryable } from '../db/driver';
+import { providerState, type ProviderState } from '../ai/config';
 import {
   contentHash,
-  CLASSIFICATION_VERSION,
+  classificationVersion,
   type ClassificationInput,
   type WorkType,
 } from './model';
@@ -154,7 +155,7 @@ export async function listEligible(
     }))
     .filter(
       ({ input, storedHash, storedVersion }) =>
-        storedVersion !== CLASSIFICATION_VERSION || storedHash !== contentHash(input),
+        storedVersion !== classificationVersion() || storedHash !== contentHash(input),
     )
     .map(({ input }) => input);
 }
@@ -202,7 +203,7 @@ export async function recordClassification(
       result.status === 'classified' ? result.rationale : null,
       result.status === 'failed' ? result.reason : null,
       contentHash(input),
-      CLASSIFICATION_VERSION,
+      classificationVersion(),
     ],
   );
 }
@@ -262,7 +263,7 @@ export async function correctClassification(
            human_corrected = true,
            corrected_by = EXCLUDED.corrected_by,
            updated_at = now()`,
-    [workspaceId, pullRequestId, workType, hash, CLASSIFICATION_VERSION, correctedBy],
+    [workspaceId, pullRequestId, workType, hash, classificationVersion(), correctedBy],
   );
 }
 
@@ -274,6 +275,14 @@ export interface ClassificationState {
   corrected: number;
   version: string;
   pausedReason: string | null;
+  /**
+   * Three different things an owner needs told apart (spec: work-classification MODIFIED):
+   * `off` — the workspace turned it off; `unconfigured` — the deployment names no provider;
+   * `misconfigured` — it names one that cannot work; `unavailable` — configured, enabled, and
+   * failing; `running` — working.
+   */
+  availability: 'off' | 'unconfigured' | 'misconfigured' | 'unavailable' | 'running';
+  provider: ProviderState;
 }
 
 /** What an owner sees: how much is classified, pending, and failed, and why it stopped. */
@@ -296,13 +305,35 @@ export async function classificationState(
     [workspaceId],
   );
   const row = rows[0]!;
+  const provider = providerState('classification');
   return {
     enabled: settings.enabled,
     classified: row.classified,
     failed: row.failed,
     corrected: row.corrected,
     pending: Math.max(0, row.total - row.classified - row.failed),
-    version: CLASSIFICATION_VERSION,
+    version: classificationVersion(),
     pausedReason: settings.pausedReason,
+    availability: availabilityOf(settings.enabled, provider, row.failed, row.classified),
+    provider,
   };
+}
+
+/**
+ * "Nothing is classified" has several causes and they are not interchangeable to an owner: one is
+ * their choice, one is the deployment's, one is a mistake, and one is a fault.
+ */
+function availabilityOf(
+  enabled: boolean,
+  provider: ProviderState,
+  failed: number,
+  classified: number,
+): ClassificationState['availability'] {
+  if (provider.state === 'unconfigured') return 'unconfigured';
+  if (provider.state === 'misconfigured') return 'misconfigured';
+  if (!enabled) return 'off';
+  // Configured and on, but every attempt so far has failed: the provider is reachable in
+  // configuration and not in practice.
+  if (failed > 0 && classified === 0) return 'unavailable';
+  return 'running';
 }

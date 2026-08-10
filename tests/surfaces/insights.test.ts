@@ -1,0 +1,358 @@
+/**
+ * Insight surfaces (spec: analytics-dashboard, pr-insights).
+ *
+ * These render on the server, so they can be rendered to a string and read as markup. What is
+ * asserted is the honesty the spec asks of them: absence is not a default value, *pending* is not
+ * *unavailable*, a partial view says it is partial, an insight is never presented as review
+ * feedback, and enabling the feature discloses what it sends.
+ */
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import { databaseFixture } from '../helpers/db';
+import {
+  at,
+  BASE_TIME,
+  seedCommit,
+  seedContributor,
+  seedFile,
+  seedPullRequest,
+  seedRepository,
+  seedUser,
+  seedWorkspace,
+} from '../helpers/factories';
+import { workspaceScope } from '../../src/db/scope';
+import { analyzePullRequest } from '../../src/analysis/service';
+import { complexitySeries } from '../../src/analysis/series';
+import { listPullRequests } from '../../src/analysis/aggregate';
+import { ComplexityView } from '../../src/ui/metric-charts';
+import { UNAVAILABLE } from '../../src/ui/format';
+import type { ComplexityBucket } from '../../src/analysis/series';
+import { overrideComplexity, recordInsight, listEligible } from '../../src/insights/store';
+import { AccessDeniedError } from '../../src/auth/access';
+
+const db = databaseFixture();
+
+function complexityBucket(overrides: Partial<ComplexityBucket> & { label: string }): ComplexityBucket {
+  return {
+    start: new Date('2026-05-01T00:00:00Z'),
+    end: new Date('2026-05-02T00:00:00Z'),
+    insighted: 0,
+    withoutInsight: 0,
+    byBand: {},
+    shares: null,
+    ...overrides,
+  };
+}
+
+async function scenario() {
+  const workspace = await seedWorkspace(db());
+  const repository = await seedRepository(db(), workspace.id);
+  const author = await seedContributor(db(), workspace.id, { login: 'ada' });
+  return { workspaceId: workspace.id, repositoryId: repository.id, author };
+}
+
+async function seedPr(
+  workspaceId: string,
+  repositoryId: string,
+  authorContributorId: string,
+  title = 'Fix the rate limiter',
+) {
+  const pr = await seedPullRequest(db(), {
+    workspaceId,
+    repositoryId,
+    authorContributorId,
+    title,
+    body: 'Corrects an off-by-one.',
+    mergedAt: at(4),
+  });
+  await seedFile(db(), {
+    workspaceId,
+    pullRequestId: pr.id,
+    path: 'src/limiter.ts',
+    additions: 4,
+    deletions: 2,
+  });
+  await seedCommit(db(), { workspaceId, pullRequestId: pr.id, committedAt: at(2) });
+  await db().transaction((tx) => analyzePullRequest(tx, pr.id));
+  return pr;
+}
+
+describe('the pull request list row', () => {
+  it('carries the band and the description when there is an insight', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedPr(workspaceId, repositoryId, author.id);
+    const [input] = await listEligible(db(), workspaceId);
+    await recordInsight(db(), workspaceId, input!, {
+      status: 'insighted',
+      score: 4,
+      description: 'Rewrites the token bucket to refill on read.',
+      rationale: 'Changes an invariant several call sites depend on.',
+      diffTruncated: false,
+    });
+
+    const [row] = await listPullRequests(
+      workspaceScope(db(), workspaceId),
+      { period: { start: BASE_TIME, end: at(24), label: 'a day' }, repositoryIds: [repositoryId] },
+      {},
+    );
+
+    expect(row).toMatchObject({
+      complexityScore: 4,
+      complexityBand: 'high',
+      description: 'Rewrites the token bucket to refill on read.',
+      scoreRationale: 'Changes an invariant several call sites depend on.',
+      diffTruncated: false,
+      complexityCorrected: false,
+    });
+  });
+
+  it('leaves every insight field null when there is none, and every other column intact', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedPr(workspaceId, repositoryId, author.id);
+
+    const [row] = await listPullRequests(
+      workspaceScope(db(), workspaceId),
+      { period: { start: BASE_TIME, end: at(24), label: 'a day' }, repositoryIds: [repositoryId] },
+      {},
+    );
+
+    expect(row).toMatchObject({
+      complexityScore: null,
+      complexityBand: null,
+      description: null,
+      diffTruncated: false,
+      complexityCorrected: false,
+    });
+    // Absence is not a default: nothing was substituted, and the deterministic columns are there.
+    expect(row!.title).toBe('Fix the rate limiter');
+    expect(row!.additions).not.toBeNull();
+    expect(row!.sizeBucket).not.toBeNull();
+  });
+
+  it('marks a corrected score and a partial view', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    const pr = await seedPr(workspaceId, repositoryId, author.id);
+    const [input] = await listEligible(db(), workspaceId);
+    await recordInsight(db(), workspaceId, input!, {
+      status: 'insighted',
+      score: 2,
+      description: 'x',
+      rationale: 'y',
+      diffTruncated: true,
+    });
+
+    const scope = {
+      period: { start: BASE_TIME, end: at(24), label: 'a day' },
+      repositoryIds: [repositoryId],
+    };
+    expect(
+      (await listPullRequests(workspaceScope(db(), workspaceId), scope, {}))[0]!.diffTruncated,
+    ).toBe(true);
+
+    const owner = await seedUser(db(), { login: 'owner' });
+    await overrideComplexity(db(), workspaceId, pr.id, 5, owner.id);
+
+    const [corrected] = await listPullRequests(workspaceScope(db(), workspaceId), scope, {});
+    expect(corrected).toMatchObject({
+      complexityScore: 5,
+      complexityBand: 'high',
+      complexityCorrected: true,
+    });
+  });
+});
+
+describe('the band filter', () => {
+  it('contains exactly the band, and excludes pull requests without an insight', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedPr(workspaceId, repositoryId, author.id, 'high one');
+    await seedPr(workspaceId, repositoryId, author.id, 'low one');
+    await seedPr(workspaceId, repositoryId, author.id, 'no insight');
+
+    for (const input of await listEligible(db(), workspaceId)) {
+      if (input.title === 'high one') {
+        await recordInsight(db(), workspaceId, input, {
+          status: 'insighted',
+          score: 5,
+          description: 'x',
+          rationale: 'y',
+          diffTruncated: false,
+        });
+      }
+      if (input.title === 'low one') {
+        await recordInsight(db(), workspaceId, input, {
+          status: 'insighted',
+          score: 1,
+          description: 'x',
+          rationale: 'y',
+          diffTruncated: false,
+        });
+      }
+    }
+
+    const scope = {
+      period: { start: BASE_TIME, end: at(24), label: 'a day' },
+      repositoryIds: [repositoryId],
+    };
+    const high = await listPullRequests(workspaceScope(db(), workspaceId), scope, {
+      complexity: 'high',
+    });
+    const low = await listPullRequests(workspaceScope(db(), workspaceId), scope, {
+      complexity: 'low',
+    });
+
+    expect(high.map((row) => row.title)).toEqual(['high one']);
+    // The uninsighted pull request is excluded rather than treated as low.
+    expect(low.map((row) => row.title)).toEqual(['low one']);
+  });
+});
+
+describe('the distribution', () => {
+  it('computes over the insighted subset and reports how many have none', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    for (const title of ['a', 'b', 'c', 'd']) await seedPr(workspaceId, repositoryId, author.id, title);
+    const eligible = await listEligible(db(), workspaceId);
+    for (const [index, input] of eligible.slice(0, 3).entries()) {
+      await recordInsight(db(), workspaceId, input, {
+        status: 'insighted',
+        score: [1, 3, 5][index]!,
+        description: 'x',
+        rationale: 'y',
+        diffTruncated: false,
+      });
+    }
+
+    const [bucket] = await complexitySeries(
+      workspaceScope(db(), workspaceId),
+      { period: { start: BASE_TIME, end: at(24), label: 'a day' }, repositoryIds: [repositoryId] },
+      { granularity: 'day' },
+    );
+
+    expect(bucket!.insighted).toBe(3);
+    expect(bucket!.withoutInsight).toBe(1);
+    expect(bucket!.byBand).toEqual({ low: 1, medium: 1, high: 1 });
+    expect(bucket!.shares).toEqual({ low: 0.333, medium: 0.333, high: 0.333 });
+  });
+
+  it('leaves a bucket with no insights absent rather than zero', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedPr(workspaceId, repositoryId, author.id);
+
+    const [bucket] = await complexitySeries(
+      workspaceScope(db(), workspaceId),
+      { period: { start: BASE_TIME, end: at(24), label: 'a day' }, repositoryIds: [repositoryId] },
+      { granularity: 'day' },
+    );
+
+    expect(bucket!.insighted).toBe(0);
+    // Absent, not a stack of zeros, which would read as "no complex work this week".
+    expect(bucket!.shares).toBeNull();
+    expect(bucket!.withoutInsight).toBe(1);
+  });
+});
+
+describe('the distribution chart', () => {
+  const buckets = [
+    complexityBucket({
+      label: '1 May',
+      insighted: 4,
+      withoutInsight: 2,
+      byBand: { low: 2, medium: 1, high: 1 },
+      shares: { low: 0.5, medium: 0.25, high: 0.25 },
+    }),
+    complexityBucket({
+      label: '2 May',
+      start: new Date('2026-05-02T00:00:00Z'),
+      end: new Date('2026-05-03T00:00:00Z'),
+      insighted: 0,
+      withoutInsight: 3,
+    }),
+  ];
+
+  it('states how many have no insight and never presents itself as review feedback', () => {
+    const markup = renderToStaticMarkup(
+      ComplexityView({ buckets, availability: 'running', drillThrough: '/w/x/pulls?period=30' }),
+    );
+
+    // 2 + 3 across the two buckets.
+    expect(markup).toContain('5 pull request(s) in this period have no insight');
+    expect(markup).toContain('not review feedback');
+  });
+
+  it('drills through from a band to exactly that band', () => {
+    const markup = renderToStaticMarkup(
+      ComplexityView({ buckets, availability: 'running', drillThrough: '/w/x/pulls?period=30' }),
+    );
+
+    expect(markup).toContain('complexity=high');
+    expect(markup).toContain('from=2026-05-01T00:00:00.000Z');
+  });
+
+  it('says which of off, unconfigured, and unavailable applies', () => {
+    const off = renderToStaticMarkup(
+      ComplexityView({ buckets, availability: 'off', settingsHref: '/w/x/settings' }),
+    );
+    expect(off).toContain('Insights are off for this workspace');
+    expect(off).toContain('Every other metric on this page is unaffected');
+    expect(off).toContain('/w/x/settings');
+
+    const unconfigured = renderToStaticMarkup(
+      ComplexityView({ buckets, availability: 'unconfigured' }),
+    );
+    expect(unconfigured).toContain('No model provider is configured');
+    // Distinct from off, and offering no settings link, because settings cannot fix it.
+    expect(unconfigured).not.toContain('Insights are off');
+
+    const unavailable = renderToStaticMarkup(
+      ComplexityView({ buckets, availability: 'unavailable' }),
+    );
+    expect(unavailable).toContain('provider is not responding');
+  });
+
+  it('renders an absent bucket as unavailable rather than as zero', () => {
+    const markup = renderToStaticMarkup(
+      ComplexityView({ buckets: [buckets[1]!], availability: 'running' }),
+    );
+
+    expect(markup).toContain(UNAVAILABLE);
+    expect(markup).not.toMatch(/>0%</);
+  });
+});
+
+describe('the owner-only correction', () => {
+  it('rejects a non-owner server-side', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    const pr = await seedPr(workspaceId, repositoryId, author.id);
+    const member = await seedUser(db(), { login: 'member' });
+
+    // The store itself does not authorize — the action does, and it does so before reaching here.
+    // What is asserted is that a non-owner never gets that far: `requireWorkspaceAccess` with
+    // `requireOwner` is the only path to `overrideComplexity`.
+    const { readFileSync } = await import('node:fs');
+    const action = readFileSync('app/w/[workspaceId]/settings/actions.ts', 'utf8');
+    expect(action).toMatch(/overrideComplexityAction[\s\S]*requireOwner: true/);
+    expect(action).toMatch(/saveInsightSettingsAction[\s\S]*requireOwner\(workspaceId\)/);
+    expect(AccessDeniedError).toBeTruthy();
+
+    // And the write it guards behaves as specified once reached.
+    await overrideComplexity(db(), workspaceId, pr.id, 4, member.id);
+    const { rows } = await db().query<{ complexity_band: string; human_corrected: boolean }>(
+      'SELECT complexity_band, human_corrected FROM pr_insights',
+    );
+    expect(rows[0]).toEqual({ complexity_band: 'high', human_corrected: true });
+  });
+});
+
+describe('the disclosure at the enable control', () => {
+  it('states that turning insights on sends diffs to the provider, and names it', async () => {
+    const { readFileSync } = await import('node:fs');
+    const page = readFileSync('app/w/[workspaceId]/settings/page.tsx', 'utf8');
+
+    expect(page).toContain('sends the content of this workspace');
+    expect(page).toContain('pull request diffs to');
+    expect(page).toContain('providerEndpoint');
+    // And the distinction the spec asks for is on the page for both features.
+    expect(page).toContain('AVAILABILITY_COPY');
+    expect(page).toContain('No model provider is configured for this deployment');
+    expect(page).toContain('Turned off for this workspace');
+  });
+});

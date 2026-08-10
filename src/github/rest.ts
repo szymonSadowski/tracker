@@ -82,6 +82,12 @@ export interface RestFile {
   /** added | modified | removed | renamed | copied | changed | unchanged */
   status: string;
   previous_filename?: string;
+  /**
+   * The unified diff for this file. GitHub omits it for binary files and for files whose diff is
+   * too large. Read only by insight generation, which discards it (design D7) — nothing in
+   * ingestion maps it onto a normalized record, and no table has a column for it.
+   */
+  patch?: string;
 }
 
 export interface RestReviewComment {

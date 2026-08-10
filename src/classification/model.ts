@@ -6,7 +6,8 @@
  * title, description, commit messages, and changed paths — is stored data, and deciding whether a
  * classification is still current is a hash comparison, not a model call.
  */
-import { createHash } from 'node:crypto';
+import { contentDigest } from '../ai/hash';
+import { DEFAULT_ANTHROPIC_MODEL, resolveModel } from '../ai/config';
 
 /**
  * The closed set. A value outside it is a classification failure, not something to coerce into
@@ -28,14 +29,27 @@ export function isWorkType(value: unknown): value is WorkType {
   return typeof value === 'string' && (WORK_TYPES as readonly string[]).includes(value);
 }
 
-/** The model this classification layer runs on (design.md D6). */
-export const CLASSIFICATION_MODEL = 'claude-opus-5';
+/**
+ * The Anthropic default, kept for the batch path when no model is configured. It is no longer the
+ * source of truth: the model comes from configuration (design D4).
+ */
+export const CLASSIFICATION_MODEL = DEFAULT_ANTHROPIC_MODEL;
+
+/** The prompt revision. Bump it whenever the instruction block or taxonomy changes. */
+export const CLASSIFICATION_PROMPT_VERSION = 'v1';
 
 /**
- * Prompt and model revision. Bump it whenever either changes, so a bulk re-run can find the rows
- * a revision left behind (spec: "Classification is versioned and content-addressed").
+ * Prompt *and* model revision, so a bulk re-run can find the rows a revision left behind (spec:
+ * "Classification is versioned and content-addressed").
+ *
+ * The resolved model id is part of it deliberately: changing the configured model changes the
+ * results, and leaving two models' output under one label would make the version meaningless
+ * (design R2). A deployment with no provider configured stores nothing, so the `none` case only
+ * ever appears in a comparison that finds every row stale — which is correct.
  */
-export const CLASSIFICATION_VERSION = 'v1';
+export function classificationVersion(): string {
+  return `${CLASSIFICATION_PROMPT_VERSION}:${resolveModel('classification') ?? 'none'}`;
+}
 
 /** Paths per pull request included in the payload. Bounds both cost and prompt drift. */
 export const MAX_PATHS_IN_PAYLOAD = 50;
@@ -57,14 +71,11 @@ export interface ClassificationInput {
  * current revision therefore makes no provider call — a lookup, not a heuristic (design.md D6).
  */
 export function contentHash(input: ClassificationInput): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify({
-        title: input.title,
-        body: input.body ?? '',
-        commitMessages: input.commitMessages,
-        changedPaths: [...input.changedPaths].sort(),
-      }),
-    )
-    .digest('hex');
+  return contentDigest({
+    title: input.title,
+    body: input.body ?? '',
+    commitMessages: input.commitMessages,
+    // Path order is an artefact of the query, not part of the change's identity.
+    changedPaths: [...input.changedPaths].sort(),
+  });
 }

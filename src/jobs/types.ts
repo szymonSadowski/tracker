@@ -12,6 +12,8 @@ export const JOB_TYPES = [
   'workspace.recompute_analysis',
   'workspace.classify_pull_requests',
   'workspace.collect_classifications',
+  'workspace.generate_insights',
+  'workspace.collect_insights',
   'installation.reconcile_repositories',
 ] as const;
 
@@ -43,6 +45,13 @@ export interface JobPayloads {
   'workspace.classify_pull_requests': Record<string, never>;
   /** Ingest a finished classification batch; re-enqueues itself while the batch is running. */
   'workspace.collect_classifications': { batchId: string };
+  /**
+   * Generate insights for one chunk of eligible pull requests, re-enqueueing while work remains
+   * (design D8). Diffs are fetched inside the job and never persisted (design D7).
+   */
+  'workspace.generate_insights': Record<string, never>;
+  /** Ingest a finished insight batch; only reached on a provider that batches. */
+  'workspace.collect_insights': { batchId: string };
   'installation.reconcile_repositories': { installationId: string };
 }
 

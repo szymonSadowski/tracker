@@ -468,6 +468,123 @@ export async function workMixSeries(
   return [...buckets.values()].sort((a, b) => a.start.getTime() - b.start.getTime());
 }
 
+export interface ComplexityBucket {
+  start: Date;
+  end: Date;
+  label: string;
+  /** Merged pull requests carrying an insight. */
+  insighted: number;
+  /** Merged pull requests with none — reported, never counted as low (design D9). */
+  withoutInsight: number;
+  byBand: Record<string, number>;
+  /** Share per band. Absent, not zero, when a bucket has no insights at all. */
+  shares: Record<string, number> | null;
+}
+
+/**
+ * Complexity distribution over time (spec: analytics-dashboard "Complexity is presented as a
+ * distribution over time", design D9).
+ *
+ * Modelled directly on the work-mix query above, and for the same reason: computed over the
+ * insighted subset only, with the count that has none reported alongside, so a partially
+ * insighted period is visibly partial rather than quietly wrong. A bucket with nothing insighted
+ * has an absent distribution — not zeros, which would read as "no complex work this week".
+ *
+ * The join is a `LEFT JOIN` producing NULL, exactly as the classification join is. There is no
+ * query here that requires `pr_insights` to be populated, and none that fails when it is empty or
+ * absent (design D5).
+ */
+export async function complexitySeries(
+  scope: WorkspaceScope,
+  filter: MetricScope,
+  options: SeriesOptions,
+): Promise<ComplexityBucket[]> {
+  const settings = options.settings ?? DEFAULT_METRIC_SETTINGS;
+  const { trunc, step } = GRANULARITY_SQL[options.granularity];
+  const merged = buildPredicate(filter, { merged: true });
+
+  const params = [...merged.params];
+  const push = (value: unknown): string => {
+    params.push(value);
+    return `$${params.length}`;
+  };
+  const tz = push(settings.timeZone);
+  const rangeStart = push(filter.period.start);
+  const rangeEnd = push(filter.period.end);
+
+  const { rows } = await scope.query<{
+    bucket_start: Date;
+    bucket_end: Date;
+    total: number;
+    band: string | null;
+    band_count: number;
+  }>(
+    `WITH buckets AS (
+       SELECT gs AS bucket_local,
+              gs AT TIME ZONE ${tz} AS bucket_start,
+              (gs + ${step}) AT TIME ZONE ${tz} AS bucket_end
+         FROM generate_series(
+                date_trunc('${trunc}', ${rangeStart}::timestamptz AT TIME ZONE ${tz}),
+                date_trunc('${trunc}', ${rangeEnd}::timestamptz AT TIME ZONE ${tz}),
+                ${step}) gs
+        WHERE gs AT TIME ZONE ${tz} < ${rangeEnd}::timestamptz
+     ),
+     rows AS (
+       SELECT date_trunc('${trunc}', a.merged_at AT TIME ZONE ${tz}) AS bucket_local,
+              CASE WHEN i.status = 'insighted' THEN i.complexity_band END AS band
+         FROM pr_analysis a
+         LEFT JOIN pr_insights i
+           ON i.workspace_id = a.workspace_id AND i.pull_request_id = a.pull_request_id
+        WHERE ${merged.sql}
+     )
+     SELECT b.bucket_start, b.bucket_end,
+            count(r.bucket_local)::int AS total,
+            r.band,
+            count(r.band)::int AS band_count
+       FROM buckets b LEFT JOIN rows r ON r.bucket_local = b.bucket_local
+      GROUP BY b.bucket_start, b.bucket_end, r.band
+      ORDER BY b.bucket_start`,
+    params,
+  );
+
+  const buckets = new Map<number, ComplexityBucket>();
+  const totals = new Map<number, number>();
+  for (const row of rows) {
+    const key = row.bucket_start.getTime();
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        start: row.bucket_start,
+        end: row.bucket_end,
+        label: bucketLabel(row.bucket_start, options.granularity, settings.timeZone),
+        insighted: 0,
+        withoutInsight: 0,
+        byBand: {},
+        shares: null,
+      });
+    }
+    const bucket = buckets.get(key)!;
+    // One row per (bucket, band), including the null-band group, so the bucket's total is the sum
+    // across its groups rather than any single one of them.
+    totals.set(key, (totals.get(key) ?? 0) + row.total);
+    if (row.band !== null) {
+      bucket.byBand[row.band] = (bucket.byBand[row.band] ?? 0) + row.band_count;
+      bucket.insighted += row.band_count;
+    }
+  }
+
+  for (const [key, bucket] of buckets) {
+    bucket.withoutInsight = Math.max(0, (totals.get(key) ?? 0) - bucket.insighted);
+    if (bucket.insighted === 0) continue;
+    const shares: Record<string, number> = {};
+    for (const band of ['low', 'medium', 'high']) {
+      shares[band] = Math.round(((bucket.byBand[band] ?? 0) / bucket.insighted) * 1000) / 1000;
+    }
+    bucket.shares = shares;
+  }
+
+  return [...buckets.values()].sort((a, b) => a.start.getTime() - b.start.getTime());
+}
+
 export interface HistogramBin {
   label: string;
   /** Half-open, in the metric's own unit: `lower <= value < upper`. Null upper is unbounded. */

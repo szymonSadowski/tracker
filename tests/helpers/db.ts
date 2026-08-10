@@ -17,6 +17,7 @@ import { PGliteDatabase } from './pglite';
 const TABLES = [
   'pr_analysis',
   'pr_classifications',
+  'pr_insights',
   'pr_review_comments',
   'pr_commit_files',
   'pr_files',
@@ -29,6 +30,7 @@ const TABLES = [
   'github_raw_events',
   'repository_coverage',
   'workspace_classification_settings',
+  'workspace_insight_settings',
   'workspace_metric_settings',
   'workspace_memberships',
   'team_memberships',

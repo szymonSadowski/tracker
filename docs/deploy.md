@@ -101,14 +101,50 @@ recorded per repository.
 
 `GITHUB_WEBHOOK_SECRET` is reserved for the deferred webhook path and currently unused.
 
-### Worker only
+### Model provider — worker only
+
+Both AI features (work classification, pull request insights) run through one provider chosen by
+configuration. Every variable is read through `src/config/env.ts`, and none may ever be prefixed
+`NEXT_PUBLIC_` — that prefix is what would inline a key, an endpoint, or a model id into the
+browser bundle.
 
 | Variable | Notes |
 | --- | --- |
-| `ANTHROPIC_API_KEY` | read by the SDK directly, not through `src/config/env.ts` |
+| `AI_PROVIDER` | `openai-compatible` \| `anthropic`. **Unset means unconfigured** |
+| `AI_BASE_URL` | required for `openai-compatible`; the chat completions root |
+| `AI_API_KEY` | required for both |
+| `AI_MODEL` | default model for every feature |
+| `AI_CLASSIFICATION_MODEL`, `AI_INSIGHTS_MODEL` | per-feature overrides |
+| `AI_REQUEST_TIMEOUT_MS`, `AI_MAX_CONCURRENCY`, `AI_MAX_RETRIES` | bounds on the synchronous path |
 
-Only needed if work classification is enabled for a workspace. It is **off by default**. Never set
-it on the web process — nothing there imports the SDK, and a lint rule keeps it that way.
+**Unset is a supported state.** Both features report themselves unconfigured, no request is
+attempted, no job fails, and every deterministic metric is computed and displayed normally. Set but
+incoherent — unknown identity, missing key, `openai-compatible` with no base URL — fails at startup
+naming the variable.
+
+Set these on the **worker only**. Nothing on the web process imports a provider adapter, and
+`import 'server-only'` in `src/ai/` makes an accidental client import a build failure.
+
+#### What each feature transmits, and why `AI_BASE_URL` is a privacy decision
+
+Classification sends titles, descriptions, commit messages, changed paths, and line counts. **No
+file contents.**
+
+Insights send **diff content** — the actual source of the change — because complexity has to be
+judged from what a change contains rather than from its line counts. It is bounded (the workspace's
+churn exclusions, 50 files, 16 KB per file, 128 KB per pull request), never written to Tracker's
+database, and **off by default per workspace**; the control an owner uses to turn it on says so and
+names the provider.
+
+So: **pointing `AI_PROVIDER` and `AI_BASE_URL` at a third-party endpoint means sending your
+customers' source code there.** On a company-internal gateway that is a different proposition from
+a public API, and this is the variable where the difference is decided. Leaving insights off, or
+leaving `AI_PROVIDER` unset, transmits nothing.
+
+**Spend.** Each workspace carries its own bound, in cents, set on the settings page and checked
+*before* a chunk starts — reaching it pauses the run with a reason visible to owners rather than
+failing. The insight prompt carries diff content and is therefore substantially larger than the
+classification prompt; set the bound accordingly.
 
 ---
 
@@ -167,7 +203,7 @@ npm run db:migrate && npm run build
 ```
 
 Set all **required** variables in Vercel's environment settings, plus any optional ones you are
-overriding. Do not set `ANTHROPIC_API_KEY` here.
+overriding. Do not set the `AI_*` variables here — they belong on the worker.
 
 Set `APP_BASE_URL` to your production domain, not the generated `*.vercel.app` URL.
 
@@ -189,7 +225,7 @@ docker run --env-file .env.scheduler tracker npm run scheduler
 ```
 
 Neither needs an inbound port. Both need `DATABASE_URL` and the GitHub App credentials; the worker
-additionally needs `ANTHROPIC_API_KEY` if classification is on.
+additionally needs the `AI_*` variables if either AI feature is in use.
 
 Size the worker first, then scale: one worker is enough for a handful of repositories; add copies
 when queue depth stops returning to zero between syncs.
@@ -449,7 +485,7 @@ Set these in the Vercel project, on top of the [required variables](#required--a
 | `JOBS_DRAIN_BUDGET_MS` | wall-clock budget for one pass; default `60000`. **Raise it** — the route declares `maxDuration = 300`, so the default uses a fifth of the ceiling. Go up in steps and confirm each pass still returns, because the real ceiling is plan-dependent (60 s on Hobby without Fluid Compute) |
 | `JOBS_DRAIN_RESERVE_MS` | held back so a pass never starts a job it cannot finish; default `30000`. **Leave it alone.** It must cover the *longest* job, not the average one — measured jobs run 1–2 s but one backfill page took ~40 s |
 | `DATABASE_URL_DIRECT` | direct (unpooled) string used by job execution and migrations; pages keep using the pooled `DATABASE_URL`. **Set automatically** if you connected Neon through Vercel's integration — it provisions `DATABASE_URL_UNPOOLED`, which is read as a fallback |
-| `ANTHROPIC_API_KEY` | **only if classification is enabled** — see below |
+| `AI_PROVIDER`, `AI_API_KEY`, `AI_MODEL` (+ `AI_BASE_URL` for `openai-compatible`) | **only if an AI feature is in use** — see "Model provider" above, including what enabling insights transmits |
 
 Set these on **Preview** as well as Production if you want preview deployments to work at all. Vercel
 scopes environment variables per environment, and a preview without them fails with
@@ -538,8 +574,9 @@ Whichever you choose, overlapping invocations are safe — `FOR UPDATE SKIP LOCK
 pass steps over rows the first is holding.
 
 Environment differs from Path A in one important way: the drain runs inside the web deployment, so
-**`ANTHROPIC_API_KEY` must be set on it** if classification is enabled for any workspace. Path A's
-advice to keep that key off the web deployment does not apply here.
+**the `AI_*` variables must be set on it** if either AI feature is in use. Path A's advice to keep
+them off the web deployment does not apply here. They still never reach the browser — none is
+prefixed `NEXT_PUBLIC_`, and `src/ai/` carries `import 'server-only'`.
 
 Concurrent invocations are safe: `FOR UPDATE SKIP LOCKED` means a second pass steps over rows the
 first is holding. Overlap is wasteful, not dangerous.
@@ -692,10 +729,16 @@ GitHub**. Nothing is purged today; a retention policy is an open question, so pl
 - **File-level diff ingestion** is materially more expensive in GitHub API quota than the pull
   request record itself. It runs as a low-priority backwards fill-in for exactly this reason.
   Below `RATE_LIMIT_SAFETY_THRESHOLD` remaining points, non-urgent work pauses rather than fails.
-- **Classification** is off by default per workspace, runs through Anthropic Message Batches at
-  half the standard price, is content-hashed so unchanged pull requests cost nothing on a re-run,
-  and is bounded by a per-workspace spend limit checked *before* a batch is enqueued. Exceeding it
-  pauses the run with a reason visible to owners.
+- **Classification** is off by default per workspace, is content-hashed so unchanged pull requests
+  cost nothing on a re-run, and is bounded by a per-workspace spend limit checked *before* any
+  request is made. Exceeding it pauses the run with a reason visible to owners. On `anthropic` it
+  runs through Message Batches at half the standard price; an OpenAI-compatible gateway has no
+  batch mechanism, so it costs roughly twice as much per token.
+- **Insights** are off by default per workspace and carry a much larger prompt than classification,
+  because it includes diff content. Bounded at 128 KB of diff per pull request, content-hashed
+  against the commit oids so an unchanged pull request costs nothing, and paused before a chunk
+  starts when the workspace's spend bound would be exceeded. A prompt or model revision bump
+  re-fetches every diff from GitHub, so bump it deliberately.
 
 ---
 

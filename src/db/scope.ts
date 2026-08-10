@@ -29,6 +29,7 @@ export const WORKSPACE_SCOPED_TABLES = [
   'pr_commit_files',
   'pr_review_comments',
   'pr_classifications',
+  'pr_insights',
   'repository_commits',
   'repository_coverage',
   'sync_runs',
@@ -38,6 +39,7 @@ export const WORKSPACE_SCOPED_TABLES = [
   'workspace_memberships',
   'workspace_members',
   'workspace_classification_settings',
+  'workspace_insight_settings',
   'workspace_metric_settings',
   'repository_permissions',
 ] as const;

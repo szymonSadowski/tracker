@@ -42,6 +42,7 @@ import {
   DistributionView,
   ThroughputChart,
   WorkMixView,
+  ComplexityView,
 } from '@/ui/metric-charts';
 import {
   contributorThroughputSeries,
@@ -49,10 +50,12 @@ import {
   metricDistribution,
   metricSeries,
   workMixSeries,
+  complexitySeries,
 } from '@/analysis/series';
 import { assignTiers, loadBenchmarkThresholds } from '@/analysis/benchmarks';
 import { loadMetricSettings } from '@/analysis/settings';
 import { loadClassificationSettings } from '@/classification/store';
+import { insightState } from '@/insights/store';
 import { coverageStart, listCoverage } from '@/repositories/coverage';
 
 /**
@@ -178,7 +181,7 @@ export default async function TeamViewPage({
   // Everything below reads the same rollup layer the tiles above read, so a chart and a tile can
   // never disagree about the same metric (design.md D3). The reads themselves are independent, so
   // they go in two rounds: what nothing depends on, then what needs the first round's answers.
-  const [metrics, outside, settings, coverage, thresholds, classificationSettings] =
+  const [metrics, outside, settings, coverage, thresholds, classificationSettings, insights] =
     await Promise.all([
       teamMetrics(scope, filter),
       unassignedActivity(scope, { period, repositoryIds: access.visibleRepositoryIds }),
@@ -186,6 +189,8 @@ export default async function TeamViewPage({
       listCoverage(db(), workspaceId, { repositoryIds: access.visibleRepositoryIds }),
       loadBenchmarkThresholds(db()),
       loadClassificationSettings(db(), workspaceId),
+      // Stored counts and configuration. Rendering this page triggers no generation (design D1).
+      insightState(db(), workspaceId),
     ]);
   const churnCoverage = coverageStart(
     coverage.filter((record) => record.dataClass === 'file_diffs'),
@@ -199,6 +204,7 @@ export default async function TeamViewPage({
     cycleDistribution,
     workMix,
     authorThroughput,
+    complexity,
     mergeEvents,
   ] = await Promise.all([
     metricSeries(scope, filter, {
@@ -227,6 +233,9 @@ export default async function TeamViewPage({
       settings,
       coverageStart: status.coverageStart,
     }),
+    insights.availability === 'running'
+      ? complexitySeries(scope, filter, { granularity, settings })
+      : Promise.resolve([]),
     // The same team scope as the bucketed per-author chart, at per-pull-request resolution. Both
     // charts then draw from one selection, so they cannot describe different people. That
     // selection is applied where it is made, in the chart: the rollup layer accepts no set of
@@ -441,6 +450,15 @@ export default async function TeamViewPage({
         <WorkMixView
           buckets={workMix}
           enabled={classificationSettings.enabled}
+          drillThrough={drillThrough}
+          settingsHref={isOwner ? `/w/${workspaceId}/settings` : undefined}
+        />
+      </Section>
+
+      <Section title="Complexity">
+        <ComplexityView
+          buckets={complexity}
+          availability={insights.availability}
           drillThrough={drillThrough}
           settingsHref={isOwner ? `/w/${workspaceId}/settings` : undefined}
         />

@@ -117,7 +117,14 @@ export function mapRestCommit(commit: RestCommit): NormalizedCommit | undefined 
   };
 }
 
-/** REST's `status` and GraphQL's `changeType` map onto the same six kinds (spec: identical records). */
+/**
+ * REST's `status` and GraphQL's `changeType` map onto the same six kinds (spec: identical
+ * records).
+ *
+ * `patch` is deliberately not mapped. It is carried on the REST payload for insight generation to
+ * read and discard; putting it on a normalized record is how it would end up in a table (design
+ * D7: "fetched, used, and discarded").
+ */
 export function mapRestFile(file: RestFile): NormalizedFile {
   return {
     path: file.filename,

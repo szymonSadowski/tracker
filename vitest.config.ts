@@ -16,6 +16,10 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
+      // `server-only` throws unless resolved under React's `react-server` condition, which the
+      // Next build sets and a plain Node test run does not. Point it at the package's own empty
+      // module so a server module can be exercised directly (design D10).
+      'server-only': fileURLToPath(new URL('./node_modules/server-only/empty.js', import.meta.url)),
     },
   },
 });

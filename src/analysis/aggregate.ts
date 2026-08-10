@@ -279,6 +279,18 @@ export interface PullRequestListItem {
   deletions: number | null;
   filesChanged: number | null;
   sizeBucket: SizeBucket | null;
+  /**
+   * The insight, when there is one. Every field is null for a pull request without one, and the
+   * row is otherwise unaffected — the join is a LEFT JOIN and every surface reading it tolerates
+   * an empty one (design D5).
+   */
+  complexityScore: number | null;
+  complexityBand: string | null;
+  description: string | null;
+  scoreRationale: string | null;
+  diffTruncated: boolean;
+  complexityCorrected: boolean;
+  insightFailureReason: string | null;
 }
 
 /**
@@ -294,6 +306,12 @@ export async function listPullRequests(
     state?: 'open' | 'closed' | 'merged';
     /** Narrows to one classified work type, for a work-mix segment drill-through. */
     workType?: string;
+    /**
+     * Narrows to one complexity band, for a distribution segment drill-through. Pull requests
+     * without an insight are *excluded* rather than treated as low: absence is not a value
+     * (spec: analytics-dashboard "A viewer filters by complexity").
+     */
+    complexity?: string;
   } = {},
 ): Promise<PullRequestListItem[]> {
   const predicate = buildPredicate(filter, { merged: options.merged ?? true });
@@ -310,6 +328,14 @@ export async function listPullRequests(
                               AND k.pull_request_id = a.pull_request_id
                               AND k.status = 'classified'
                               AND k.work_type = $${params.length})`;
+  }
+  if (options.complexity) {
+    params.push(options.complexity);
+    extra += ` AND EXISTS (SELECT 1 FROM pr_insights i
+                            WHERE i.workspace_id = a.workspace_id
+                              AND i.pull_request_id = a.pull_request_id
+                              AND i.status = 'insighted'
+                              AND i.complexity_band = $${params.length})`;
   }
   params.push(options.limit ?? 200);
   const limitParam = `$${params.length}`;
@@ -331,17 +357,29 @@ export async function listPullRequests(
     deletions: number | null;
     files_changed: number | null;
     size_bucket: SizeBucket | null;
+    complexity_score: number | null;
+    complexity_band: string | null;
+    description: string | null;
+    score_rationale: string | null;
+    diff_truncated: boolean | null;
+    complexity_corrected: boolean | null;
+    insight_failure_reason: string | null;
   }>(
     `SELECT pr.id, pr.number, pr.title, pr.url, pr.state,
             r.full_name AS repository_full_name,
             c.login AS author_login,
             a.author_contributor_id, a.merged_at, a.opened_at,
             a.cycle_time_seconds, a.time_to_first_review_seconds,
-            a.additions, a.deletions, a.files_changed, a.size_bucket
+            a.additions, a.deletions, a.files_changed, a.size_bucket,
+            i.complexity_score, i.complexity_band, i.description, i.score_rationale,
+            i.diff_truncated, i.human_corrected AS complexity_corrected,
+            i.failure_reason AS insight_failure_reason
        FROM pr_analysis a
        JOIN pull_requests pr ON pr.id = a.pull_request_id
        JOIN repositories r ON r.id = a.repository_id
        LEFT JOIN contributors c ON c.id = a.author_contributor_id
+       LEFT JOIN pr_insights i
+         ON i.workspace_id = a.workspace_id AND i.pull_request_id = a.pull_request_id
       WHERE ${predicate.sql}${extra}
       ORDER BY COALESCE(a.merged_at, a.opened_at) DESC
       LIMIT ${limitParam}`,
@@ -365,6 +403,13 @@ export async function listPullRequests(
     deletions: row.deletions,
     filesChanged: row.files_changed,
     sizeBucket: row.size_bucket,
+    complexityScore: row.complexity_score,
+    complexityBand: row.complexity_band,
+    description: row.description,
+    scoreRationale: row.score_rationale,
+    diffTruncated: row.diff_truncated ?? false,
+    complexityCorrected: row.complexity_corrected ?? false,
+    insightFailureReason: row.insight_failure_reason,
   }));
 }
 
