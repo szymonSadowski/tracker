@@ -115,6 +115,18 @@ export interface AiConfig {
   requestTimeoutMs: number;
   maxConcurrency: number;
   maxRetries: number;
+  /**
+   * The insight spend bound, in cents per period, for a workspace that has not set its own.
+   *
+   * Deliberately a deployment setting rather than a workspace one: it is the operator who knows
+   * what the provider costs and what the budget is, and a number in a settings page is a decision
+   * an owner has to guess at. It is bounded by default for the same reason insights are off by
+   * default — the safe direction to be wrong in is spending too little (design R3).
+   *
+   * A workspace's own stored bound, if it has one, wins. To run effectively unbounded, set this
+   * high rather than to zero: zero means no spend is permitted at all.
+   */
+  insightSpendBoundCents: number;
 }
 
 export interface AppConfig {
@@ -192,6 +204,7 @@ export function aiDefaults(): AiConfig {
     requestTimeoutMs: integer('AI_REQUEST_TIMEOUT_MS', 60_000),
     maxConcurrency: integer('AI_MAX_CONCURRENCY', 4),
     maxRetries: integer('AI_MAX_RETRIES', 3),
+    insightSpendBoundCents: integer('AI_INSIGHT_SPEND_BOUND_CENTS', 500),
   };
 }
 

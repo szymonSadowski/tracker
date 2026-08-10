@@ -26,39 +26,26 @@ function fail(error: unknown): never {
   throw error;
 }
 
-/** A bound in cents from a form field: blank means unbounded, never zero. */
-function spendBound(raw: FormDataEntryValue | null): number | null {
-  const value = String(raw ?? '').trim();
-  if (value === '') return null;
-  const parsed = Number.parseInt(value, 10);
-  return Number.isNaN(parsed) ? null : Math.max(0, parsed);
-}
-
 /**
- * Turn classification on or off, and set its spend bound and confidence threshold.
+ * Turn classification on or off.
+ *
+ * The only decision exposed is on or off. The spend bound and confidence threshold keep their
+ * stored values — they are operational bounds, not a choice to put in front of an owner, and a
+ * numeric field in a settings page is an invitation to get them wrong.
  *
  * Classification sends titles, descriptions, commit messages, changed paths, and line counts — no
  * file contents — so enabling it carries no source-transmission disclosure. That is the difference
- * between this control and the insight one below it, and it is why they are separate forms rather
- * than one "enable AI" switch.
+ * between this control and the insight one below it.
  */
-export async function saveClassificationSettingsAction(
+export async function toggleClassificationAction(
   workspaceId: string,
-  formData: FormData,
+  enabled: boolean,
 ): Promise<void> {
   try {
     await requireOwner(workspaceId);
-    const threshold = Number.parseFloat(String(formData.get('confidenceThreshold') ?? ''));
     await saveClassificationSettings(db(), workspaceId, {
-      enabled: formData.get('enabled') === 'on',
-      spendBoundCents: spendBound(formData.get('spendBoundCents')),
-      // Below the threshold a classification is stored and shown on the pull request, but counts
-      // as unclassified for the ratios. Out-of-range input keeps the stored value.
-      ...(Number.isNaN(threshold) || threshold < 0 || threshold > 1
-        ? {}
-        : { confidenceThreshold: threshold }),
-      // Changing the settings clears a pause the previous bound caused; the next run decides
-      // afresh rather than staying paused against a bound that no longer applies.
+      enabled,
+      // Turning it back on clears a pause the previous bound caused; the next run decides afresh.
       pausedReason: null,
     });
   } catch (error) {
@@ -68,23 +55,21 @@ export async function saveClassificationSettingsAction(
 }
 
 /**
- * Turn insights on or off, and set the spend bound.
+ * Turn insights on or off.
  *
- * Turning them on is what starts sending diff content to the configured provider; the control
- * that submits this form says so and names the provider (design R8). Turning them off stops every
- * further retrieval and transmission, and leaves stored insights visible.
+ * Turning them on is what starts sending diff content to the configured provider; the control that
+ * submits this says so and names the provider (design R8). Turning them off stops every further
+ * retrieval and transmission, and leaves stored insights visible.
  */
-export async function saveInsightSettingsAction(
-  workspaceId: string,
-  formData: FormData,
-): Promise<void> {
+export async function toggleInsightsAction(workspaceId: string, enabled: boolean): Promise<void> {
   try {
     await requireOwner(workspaceId);
     await saveInsightSettings(db(), workspaceId, {
-      enabled: formData.get('enabled') === 'on',
-      spendBoundCents: spendBound(formData.get('spendBoundCents')),
-      // Changing the settings clears a pause the previous bound caused; the next run decides
-      // afresh rather than staying paused against a bound that no longer applies.
+      enabled,
+      // Clear any per-workspace bound left over from when this page exposed one. Nothing can set
+      // it now, so a stale value would be a bound no owner could see or raise — and one set too
+      // low pauses every run forever. Null hands the decision back to the deployment default.
+      spendBoundCents: null,
       pausedReason: null,
     });
   } catch (error) {

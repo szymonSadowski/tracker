@@ -330,7 +330,7 @@ describe('the owner-only correction', () => {
     const { readFileSync } = await import('node:fs');
     const action = readFileSync('app/w/[workspaceId]/settings/actions.ts', 'utf8');
     expect(action).toMatch(/overrideComplexityAction[\s\S]*requireOwner: true/);
-    expect(action).toMatch(/saveInsightSettingsAction[\s\S]*requireOwner\(workspaceId\)/);
+    expect(action).toMatch(/toggleInsightsAction[\s\S]*requireOwner\(workspaceId\)/);
     expect(AccessDeniedError).toBeTruthy();
 
     // And the write it guards behaves as specified once reached.
@@ -350,6 +350,10 @@ describe('the disclosure at the enable control', () => {
     expect(page).toContain('sends the content of this workspace');
     expect(page).toContain('pull request diffs to');
     expect(page).toContain('providerEndpoint');
+    // The disclosure sits with the control that causes it, and the control is on/off only —
+    // no numeric field an owner has to reason about.
+    expect(page).toMatch(/notice-warn[\s\S]*FeatureToggle[\s\S]*AI Insights/);
+    expect(page).not.toMatch(/type="number"/);
     // And the distinction the spec asks for is on the page for both features.
     expect(page).toContain('AVAILABILITY_COPY');
     expect(page).toContain('No model provider is configured for this deployment');

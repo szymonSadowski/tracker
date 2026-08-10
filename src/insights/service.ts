@@ -176,13 +176,11 @@ export async function generateInsights(
   // The bound is checked before a single diff is fetched, so reaching it pauses the work rather
   // than spending on it first (spec: "A spend bound is reached").
   const estimate = eligible.length * ESTIMATED_CENTS_PER_INSIGHT;
-  if (
-    settings.spendBoundCents !== null &&
-    settings.spendConsumedCents + estimate > settings.spendBoundCents
-  ) {
+  const bound = settings.effectiveSpendBoundCents;
+  if (settings.spendConsumedCents + estimate > bound) {
     const reason =
       `Paused: generating insights for ${eligible.length} pull requests would exceed the ` +
-      `${settings.spendBoundCents}c spend bound (${settings.spendConsumedCents}c used)`;
+      `${bound}c spend bound (${settings.spendConsumedCents}c used)`;
     await saveInsightSettings(database, workspaceId, { pausedReason: reason });
     return { ...idle, eligible: eligible.length, pausedReason: reason };
   }

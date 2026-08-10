@@ -56,6 +56,7 @@ function config(overrides: Partial<AiConfig> = {}): AiConfig {
     requestTimeoutMs: 60_000,
     maxConcurrency: 4,
     maxRetries: 3,
+    insightSpendBoundCents: 500,
     ...overrides,
   };
 }

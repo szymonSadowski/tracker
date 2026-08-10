@@ -10,7 +10,7 @@ import { classificationState, loadClassificationSettings } from '@/classificatio
 import { insightState, loadInsightSettings } from '@/insights/store';
 import { HistorySyncControl } from './history-sync';
 import { SyncNowButton } from './sync-now';
-import { saveClassificationSettingsAction, saveInsightSettingsAction } from './actions';
+import { toggleClassificationAction, toggleInsightsAction } from './actions';
 
 /**
  * Why an AI feature is producing nothing. Four different causes, three of which an owner can act
@@ -23,6 +23,34 @@ const AVAILABILITY_COPY: Record<string, string> = {
   unavailable: 'Configured and on, but the provider is not responding',
   running: 'Running',
 };
+
+/**
+ * An on/off control for one AI feature.
+ *
+ * The switch *is* the submit button, so there is nothing to save and no state to reconcile — one
+ * click, one server action, one re-render. That also keeps the page a server component: no client
+ * JavaScript, and the animation is a CSS transition on the rendered state (design D10).
+ */
+function FeatureToggle({
+  action,
+  enabled,
+  label,
+}: {
+  action: () => Promise<void>;
+  enabled: boolean;
+  label: string;
+}) {
+  return (
+    <form action={action}>
+      <button type="submit" role="switch" aria-checked={enabled} className="switch-row">
+        <span className={enabled ? 'switch switch-on' : 'switch'} aria-hidden="true">
+          <span className="switch-knob" />
+        </span>
+        <span>{label}</span>
+      </button>
+    </form>
+  );
+}
 
 /** Installation settings: repository scope, connection health, and sync state. Owner only. */
 export default async function SettingsPage({
@@ -206,38 +234,11 @@ export default async function SettingsPage({
           counts. It sends no file contents.
         </p>
 
-        <form action={saveClassificationSettingsAction.bind(null, workspaceId)}>
-          <label>
-            <input
-              type="checkbox"
-              name="enabled"
-              defaultChecked={classificationSettings.enabled}
-            />{' '}
-            Enable classification for this workspace
-          </label>
-          <label>
-            Spend bound per period, in cents (blank for unbounded)
-            <input
-              type="number"
-              name="spendBoundCents"
-              min={0}
-              defaultValue={classificationSettings.spendBoundCents ?? ''}
-            />
-          </label>
-          <label>
-            Confidence threshold (0–1). Below it a work type is stored and shown on the pull
-            request, but counts as unclassified for the ratios.
-            <input
-              type="number"
-              name="confidenceThreshold"
-              min={0}
-              max={1}
-              step={0.05}
-              defaultValue={classificationSettings.confidenceThreshold}
-            />
-          </label>
-          <button type="submit">Save</button>
-        </form>
+        <FeatureToggle
+          action={toggleClassificationAction.bind(null, workspaceId, !classificationSettings.enabled)}
+          enabled={classificationSettings.enabled}
+          label="Classification"
+        />
 
         <h3>Insights</h3>
         <p className="muted">
@@ -248,11 +249,8 @@ export default async function SettingsPage({
           {insights.pausedReason ? ` · ${insights.pausedReason}` : ''}
         </p>
         <p className="muted">
-          Spend so far this period: {insights.enabled ? insightSettings.spendConsumedCents : 0}c
-          {insightSettings.spendBoundCents === null
-            ? ' of an unbounded budget'
-            : ` of a ${insightSettings.spendBoundCents}c bound`}
-          .
+          Spend so far this period: {insights.enabled ? insightSettings.spendConsumedCents : 0}c of
+          a {insightSettings.effectiveSpendBoundCents}c bound, set for this deployment.
         </p>
 
         {/*
@@ -271,22 +269,11 @@ export default async function SettingsPage({
           continues to send no file contents.
         </p>
 
-        <form action={saveInsightSettingsAction.bind(null, workspaceId)}>
-          <label>
-            <input type="checkbox" name="enabled" defaultChecked={insightSettings.enabled} /> Enable
-            insights for this workspace
-          </label>
-          <label>
-            Spend bound per period, in cents (blank for unbounded)
-            <input
-              type="number"
-              name="spendBoundCents"
-              min={0}
-              defaultValue={insightSettings.spendBoundCents ?? ''}
-            />
-          </label>
-          <button type="submit">Save</button>
-        </form>
+        <FeatureToggle
+          action={toggleInsightsAction.bind(null, workspaceId, !insightSettings.enabled)}
+          enabled={insightSettings.enabled}
+          label="AI Insights"
+        />
       </Section>
 
       <Section title="Members">
