@@ -116,6 +116,7 @@ browser bundle.
 | `AI_MODEL` | default model for every feature |
 | `AI_CLASSIFICATION_MODEL`, `AI_INSIGHTS_MODEL` | per-feature overrides |
 | `AI_REQUEST_TIMEOUT_MS`, `AI_MAX_CONCURRENCY`, `AI_MAX_RETRIES` | bounds on the synchronous path |
+| `AI_INSIGHT_SPEND_BOUND_CENTS` | insight spend bound per workspace per period; default `500` |
 
 **Unset is a supported state.** Both features report themselves unconfigured, no request is
 attempted, no job fails, and every deterministic metric is computed and displayed normally. Set but
@@ -141,10 +142,15 @@ customers' source code there.** On a company-internal gateway that is a differen
 a public API, and this is the variable where the difference is decided. Leaving insights off, or
 leaving `AI_PROVIDER` unset, transmits nothing.
 
-**Spend.** Each workspace carries its own bound, in cents, set on the settings page and checked
-*before* a chunk starts — reaching it pauses the run with a reason visible to owners rather than
-failing. The insight prompt carries diff content and is therefore substantially larger than the
-classification prompt; set the bound accordingly.
+**Spend.** `AI_INSIGHT_SPEND_BOUND_CENTS` bounds each workspace's insight spend per period, and is
+checked *before* a chunk starts — reaching it pauses the run with a reason visible to owners rather
+than failing. It is a deployment setting rather than a per-workspace one on purpose: the operator
+knows what the provider costs, and the settings page deliberately offers owners only on and off.
+
+Size it against `ESTIMATED_CENTS_PER_INSIGHT` (`src/insights/service.ts`, currently 10) times the
+backlog. **A bound below one chunk's estimate pauses every run and produces nothing** — with a
+25-pull-request chunk the first pass alone estimates 250c. The insight prompt carries diff content
+and is far larger than the classification prompt, so do not size it from classification's spend.
 
 ---
 

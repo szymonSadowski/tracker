@@ -28,11 +28,13 @@ import {
 } from '../../src/insights/model';
 import {
   listEligible,
+  loadInsightSettings,
   overrideComplexity,
   recordInsight,
   insightState,
   saveInsightSettings,
 } from '../../src/insights/store';
+import { aiDefaults } from '../../src/config/env';
 
 const db = databaseFixture();
 
@@ -248,6 +250,44 @@ describe('the write', () => {
       'SELECT insight_version, diff_truncated FROM pr_insights',
     );
     expect(rows[0]).toEqual({ insight_version: insightVersion(), diff_truncated: true });
+  });
+});
+
+/**
+ * The spend bound is a deployment decision, not a workspace one — an operator knows what the
+ * provider costs; an owner would be guessing. A workspace that has never set one is still bounded.
+ */
+describe('the spend bound', () => {
+  it('falls back to the deployment default when the workspace has none', async () => {
+    const workspace = await seedWorkspace(db());
+
+    // No row at all.
+    const fresh = await loadInsightSettings(db(), workspace.id);
+    expect(fresh.spendBoundCents).toBeNull();
+    expect(fresh.effectiveSpendBoundCents).toBe(aiDefaults().insightSpendBoundCents);
+    expect(fresh.effectiveSpendBoundCents).toBeGreaterThan(0);
+
+    // A row that stores no bound of its own.
+    await saveInsightSettings(db(), workspace.id, { enabled: true });
+    const stored = await loadInsightSettings(db(), workspace.id);
+    expect(stored.spendBoundCents).toBeNull();
+    expect(stored.effectiveSpendBoundCents).toBe(aiDefaults().insightSpendBoundCents);
+  });
+
+  it("lets a workspace's own bound win, and never writes the deployment default back", async () => {
+    const workspace = await seedWorkspace(db());
+
+    await saveInsightSettings(db(), workspace.id, { enabled: true, spendBoundCents: 42 });
+
+    const settings = await loadInsightSettings(db(), workspace.id);
+    expect(settings.effectiveSpendBoundCents).toBe(42);
+    // The derived value is never persisted, so raising the deployment default reaches every
+    // workspace that has not overridden it.
+    const { rows } = await db().query<{ spend_bound_cents: number | null }>(
+      'SELECT spend_bound_cents FROM workspace_insight_settings WHERE workspace_id = $1',
+      [workspace.id],
+    );
+    expect(rows[0]!.spend_bound_cents).toBe(42);
   });
 });
 

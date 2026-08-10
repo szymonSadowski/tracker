@@ -8,6 +8,7 @@
  */
 import type { Queryable } from '../db/driver';
 import { providerState, type ProviderState } from '../ai/config';
+import { aiDefaults } from '../config/env';
 import {
   bandForScore,
   insightContentHash,
@@ -18,7 +19,14 @@ import {
 
 export interface InsightSettings {
   enabled: boolean;
+  /** The workspace's own bound, if it has one. Null means "use the deployment's". */
   spendBoundCents: number | null;
+  /**
+   * The bound that actually applies: the workspace's own, else the deployment default from
+   * `AI_INSIGHT_SPEND_BOUND_CENTS`. Derived on read and never written back, so raising the
+   * deployment default takes effect everywhere that has not overridden it.
+   */
+  effectiveSpendBoundCents: number;
   spendConsumedCents: number;
   spendPeriodStart: Date;
   pausedReason: string | null;
@@ -29,6 +37,7 @@ export const DEFAULT_INSIGHT_SETTINGS: InsightSettings = {
   // sending diff content to the configured provider (design R8).
   enabled: false,
   spendBoundCents: null,
+  effectiveSpendBoundCents: 0,
   spendConsumedCents: 0,
   spendPeriodStart: new Date(0),
   pausedReason: null,
@@ -49,11 +58,15 @@ export async function loadInsightSettings(
        FROM workspace_insight_settings WHERE workspace_id = $1`,
     [workspaceId],
   );
+  const deploymentBound = aiDefaults().insightSpendBoundCents;
   const row = rows[0];
-  if (!row) return DEFAULT_INSIGHT_SETTINGS;
+  if (!row) {
+    return { ...DEFAULT_INSIGHT_SETTINGS, effectiveSpendBoundCents: deploymentBound };
+  }
   return {
     enabled: row.enabled,
     spendBoundCents: row.spend_bound_cents,
+    effectiveSpendBoundCents: row.spend_bound_cents ?? deploymentBound,
     spendConsumedCents: row.spend_consumed_cents,
     spendPeriodStart: row.spend_period_start,
     pausedReason: row.paused_reason,
@@ -66,6 +79,9 @@ export async function saveInsightSettings(
   settings: Partial<InsightSettings>,
 ): Promise<InsightSettings> {
   const merged = { ...(await loadInsightSettings(db, workspaceId)), ...settings };
+  // Only the workspace's own bound is stored; the derived one is recomputed on every read.
+  merged.effectiveSpendBoundCents =
+    merged.spendBoundCents ?? aiDefaults().insightSpendBoundCents;
   await db.query(
     `INSERT INTO workspace_insight_settings
        (workspace_id, enabled, spend_bound_cents, spend_consumed_cents, spend_period_start,
