@@ -98,3 +98,39 @@ export async function runDueScheduledTasks(
   }
   return results;
 }
+
+/**
+ * Claim one tick of a named throttle, returning true at most once per `intervalSeconds` across
+ * every instance (design D11).
+ *
+ * The same row lock `runDueScheduledTasks` uses, exposed for callers that are not scheduled tasks
+ * — the request-driven nudge, where the throttle is the whole point: without it every navigation
+ * by every member would start a drain, and each one can spend AI budget.
+ */
+export async function claimThrottleTick(
+  database: Database,
+  name: string,
+  intervalSeconds: number,
+): Promise<boolean> {
+  return database.transaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO scheduled_tasks (name, interval_seconds)
+       VALUES ($1, $2)
+       ON CONFLICT (name) DO UPDATE SET interval_seconds = EXCLUDED.interval_seconds`,
+      [name, intervalSeconds],
+    );
+    const { rows } = await tx.query<{ name: string }>(
+      `UPDATE scheduled_tasks
+          SET next_run_at = now() + make_interval(secs => interval_seconds::double precision),
+              last_run_at = now()
+        WHERE name = (
+          SELECT name FROM scheduled_tasks
+           WHERE name = $1 AND enabled AND next_run_at <= now()
+           FOR UPDATE SKIP LOCKED
+        )
+        RETURNING name`,
+      [name],
+    );
+    return rows.length > 0;
+  });
+}

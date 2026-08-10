@@ -331,6 +331,9 @@ describe('the owner-only correction', () => {
     const action = readFileSync('app/w/[workspaceId]/settings/actions.ts', 'utf8');
     expect(action).toMatch(/overrideComplexityAction[\s\S]*requireOwner: true/);
     expect(action).toMatch(/toggleInsightsAction[\s\S]*requireOwner\(workspaceId\)/);
+    // Enabling starts the work rather than waiting for the next scheduled sweep.
+    expect(action).toMatch(/toggleInsightsAction[\s\S]*workspace\.generate_insights/);
+    expect(action).toMatch(/toggleClassificationAction[\s\S]*workspace\.classify_pull_requests/);
     expect(AccessDeniedError).toBeTruthy();
 
     // And the write it guards behaves as specified once reached.

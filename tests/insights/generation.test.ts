@@ -5,7 +5,7 @@
  * absence rather than to a default; the model describes and does not review; and none of this can
  * move a deterministic number.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { databaseFixture } from '../helpers/db';
 import {
   at,
@@ -269,10 +269,14 @@ describe('a bad answer degrades to absence, never to a default', () => {
   it('pauses rather than failing when the spend bound would be exceeded', async () => {
     const { workspaceId, repositoryId, author } = await scenario();
     await seedInsightablePullRequest(workspaceId, repositoryId, author.id);
-    await saveInsightSettings(db(), workspaceId, {
-      spendBoundCents: ESTIMATED_CENTS_PER_INSIGHT - 1,
-      spendConsumedCents: 0,
+    // The bound is a deployment setting, so that is where the test sets it.
+    const previous = process.env.AI_INSIGHT_SPEND_BOUND_CENTS;
+    process.env.AI_INSIGHT_SPEND_BOUND_CENTS = String(ESTIMATED_CENTS_PER_INSIGHT - 1);
+    onTestFinished(() => {
+      if (previous === undefined) delete process.env.AI_INSIGHT_SPEND_BOUND_CENTS;
+      else process.env.AI_INSIGHT_SPEND_BOUND_CENTS = previous;
     });
+    await saveInsightSettings(db(), workspaceId, { spendConsumedCents: 0 });
     let fetched = false;
     const provider = new FakeProvider(SCORED);
 

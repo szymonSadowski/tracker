@@ -19,12 +19,16 @@ import {
 
 export interface InsightSettings {
   enabled: boolean;
-  /** The workspace's own bound, if it has one. Null means "use the deployment's". */
+  /**
+   * A per-workspace bound, if the row carries one. **Not consulted for enforcement.** No surface
+   * can set it — the settings page offers owners on and off, nothing else — so a value here can
+   * only be a leftover from when one could, and a leftover too low to run pauses every pass
+   * forever with no way for an owner to see or raise it.
+   */
   spendBoundCents: number | null;
   /**
-   * The bound that actually applies: the workspace's own, else the deployment default from
-   * `AI_INSIGHT_SPEND_BOUND_CENTS`. Derived on read and never written back, so raising the
-   * deployment default takes effect everywhere that has not overridden it.
+   * The bound that applies: `AI_INSIGHT_SPEND_BOUND_CENTS`, always. Derived on read and never
+   * written back, so changing the deployment value takes effect everywhere at once.
    */
   effectiveSpendBoundCents: number;
   spendConsumedCents: number;
@@ -66,7 +70,7 @@ export async function loadInsightSettings(
   return {
     enabled: row.enabled,
     spendBoundCents: row.spend_bound_cents,
-    effectiveSpendBoundCents: row.spend_bound_cents ?? deploymentBound,
+    effectiveSpendBoundCents: deploymentBound,
     spendConsumedCents: row.spend_consumed_cents,
     spendPeriodStart: row.spend_period_start,
     pausedReason: row.paused_reason,
@@ -79,9 +83,8 @@ export async function saveInsightSettings(
   settings: Partial<InsightSettings>,
 ): Promise<InsightSettings> {
   const merged = { ...(await loadInsightSettings(db, workspaceId)), ...settings };
-  // Only the workspace's own bound is stored; the derived one is recomputed on every read.
-  merged.effectiveSpendBoundCents =
-    merged.spendBoundCents ?? aiDefaults().insightSpendBoundCents;
+  // The derived bound is recomputed on every read and never persisted.
+  merged.effectiveSpendBoundCents = aiDefaults().insightSpendBoundCents;
   await db.query(
     `INSERT INTO workspace_insight_settings
        (workspace_id, enabled, spend_bound_cents, spend_consumed_cents, spend_period_start,
