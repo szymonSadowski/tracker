@@ -373,7 +373,7 @@ export async function collectInsights(
   database: Database,
   workspaceId: string,
   batchId: string,
-  deps: Pick<InsightDeps, 'provider'>,
+  deps: Pick<InsightDeps, 'provider'> & { poll?: number },
 ): Promise<CollectInsightsOutcome> {
   const tally: InsightTally = { insighted: 0, failed: 0, dropped: 0 };
   const meter = ledgerMeter(database, 'insights', workspaceId);
@@ -382,6 +382,7 @@ export async function collectInsights(
     feature: 'insights',
     onResult: writer(database, workspaceId, new Map(), new Map(), tally, meter),
     priority: INSIGHT_JOB_PRIORITY,
+    poll: deps.poll,
   });
   await meter.flush();
 

@@ -201,7 +201,7 @@ metric and surface is unaffected.
                                                     │           row reads "pending"
                                                     ▼
   workspace.generate_insights ──▶ the requested PRs, up to a chunk of 25
-                                    ├── claim each as `pending` (run id + dispatched_at)
+                                    ├── claim each (run id + dispatched_at, expiring)
                                     ├── GitHub REST /pulls/{n}/files ──▶ bounded diff
                                     └── startRun ──▶ configured provider ──▶ pr_insights
                                   re-enqueues while requested work remains
@@ -235,15 +235,36 @@ plus the pull request's commit oids, which change if and only if the diff does.
 
 **Dispatch is not completion.** `startRun` returns having *submitted* on a batch provider and
 having *finished* on a synchronous one, and two rules keep the accounting honest across both. A
-dispatch writes a `pending` claim in the same transaction, so eligibility excludes work already in
-flight and a batch is never submitted twice; a claim older than `INSIGHT_RUN_TTL` is reclaimed, so a
-batch that never returns cannot strand its pull requests. And spend is charged **when a result is
-written**, at the usage the provider reports where it reports it, falling back to the per-item
-estimate where it does not — the estimate seeds the gate, reported usage settles the ledger. A run
-that delivers nothing costs nothing. The gate itself is `src/ai/spend.ts`, shared with
-classification: it takes the affordable *prefix* of the work and pauses only when that prefix is
-empty, so a workspace with headroom for twelve of twenty analyzes twelve rather than none. A spend
-period elapsing resets consumption and releases a workspace the previous bound paused.
+dispatch writes a claim in the same transaction, so eligibility excludes work already in flight and
+a batch is never submitted twice. And spend is charged **when a result is written**, at the usage
+the provider reports where it reports it, falling back to the per-item estimate where it does not —
+the estimate seeds the gate, reported usage settles the ledger. A run that delivers nothing costs
+nothing. The gate itself is `src/ai/spend.ts`, shared with classification: it takes the affordable
+*prefix* of the work and pauses only when that prefix is empty, so a workspace with headroom for
+twelve of twenty analyzes twelve rather than none. A spend period elapsing resets consumption and
+releases a workspace the previous bound paused.
+
+**A claim is `dispatched_at`, and it expires.** Not `status = 'pending'` — those were the same fact
+only while a claim could land on nothing but an empty row, and writing one then had to blank the
+score to say *pending*, so asking again destroyed the insight it was meant to replace. Resolving a
+run clears the timestamp, so a row can be both delivered and claimed: an insight on screen with a
+re-analysis outstanding.
+
+The claim is held for `RUN_TTL_MS` (26 hours — longer than a batch's advertised 24, because
+reclaiming early dispatches and bills the same pull request twice), after which the run that took it
+is gone and the pull request is free. **Expiry is a read-model rule as much as an eligibility one.**
+Three places need it — eligibility, idempotency, and display — and they must agree, so the duration
+and the two SQL fragments live in one module, `src/db/claim-window.ts`, imported by all three.
+`src/analysis` reads them from there rather than from `src/ai/`, which it may not import at all (the
+credential boundary, design D10); `src/ai/claims.ts` re-exports them. When a claim goes stale is not
+provider knowledge — it is how the table stores an unresolved run.
+
+They did not always agree, and the disagreement had a name: eligibility expired a claim while the
+pull request list read the stored status raw, so an abandoned claim read `Pending` forever — and
+`pending` renders no control to ask again. The row was eligible in the data and unreachable in the
+UI. An expired claim now reads *absent* everywhere, on the list and in the owner's in-flight count,
+and absent-and-analyzable carries the `AI Analyze` control that restarts it. A delivered status is
+never rewritten by age.
 
 An insight is a glance, not a review. The instruction block forbids correctness, quality, security,
 and risk claims, line references, and suggestions; the output schema has no field such a claim
@@ -281,7 +302,7 @@ linking into the filtered pull request list.
 | --- | --- |
 | `app/` | Next.js App Router — pages, server actions, API routes |
 | `src/config/env.ts` | every environment read, once, at startup |
-| `src/db/` | driver abstraction, `pg` pool, migrations, workspace scope |
+| `src/db/` | driver abstraction, `pg` pool, migrations, workspace scope, the AI run-claim window |
 | `src/github/` | App auth, REST + GraphQL clients, rate-limit accounting |
 | `src/installations/` | GitHub App installation lifecycle, repository reconciliation |
 | `src/ingest/` | backfill, history, incremental, file fill-in, commits, scheduled fan-out, normalizer, reprocess |
