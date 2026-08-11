@@ -80,6 +80,20 @@ async function scenario(options: { enabled?: boolean; pullRequests?: number } = 
   return { workspaceId: workspace.id, memberId: member.id, pullRequestIds };
 }
 
+/** Give the workspace's first pull request a delivered insight, as a completed run would. */
+async function insightFor(workspaceId: string, score: number) {
+  const [input] = await listEligible(db(), workspaceId);
+  const { recordInsight } = await import('../../src/insights/store');
+  await recordInsight(db(), workspaceId, input!, {
+    status: 'insighted',
+    score,
+    description: 'Corrects an off-by-one.',
+    rationale: 'Small and subtle.',
+    diffTruncated: false,
+  });
+  return input!;
+}
+
 const jobCount = async (workspaceId: string) =>
   (
     await db().query<{ count: number }>(
@@ -218,19 +232,34 @@ describe('a member asks for a pull request to be analyzed', () => {
     expect(rows[0]!.spend_consumed_cents).toBe(0);
   });
 
-  it('does nothing for a pull request that already carries a current insight', async () => {
+  /**
+   * Naming a row is the decision (spec: "An insight can be asked for again"). This used to answer
+   * *current* and enqueue nothing, which refused the one case a person is most likely to click for:
+   * an insight that came back wrong on content that has not changed since.
+   */
+  it('dispatches for a pull request that already carries a current insight', async () => {
     configuredProvider();
     const { workspaceId, memberId, pullRequestIds } = await scenario();
-    const [input] = await listEligible(db(), workspaceId);
-    const { recordInsight } = await import('../../src/insights/store');
-    await recordInsight(db(), workspaceId, input!, {
-      status: 'insighted',
-      score: 3,
-      description: 'Corrects an off-by-one.',
-      rationale: 'Small and subtle.',
-      diffTruncated: false,
+    await insightFor(workspaceId, 3);
+
+    const outcome = await requestInsight(db(), {
+      workspaceId,
+      pullRequestId: pullRequestIds[0]!,
+      requestedBy: memberId,
     });
 
+    expect(outcome).toEqual({ status: 'queued' });
+    expect(await jobCount(workspaceId)).toBe(1);
+  });
+
+  it('does nothing for a pull request whose score an owner has set by hand', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds } = await scenario();
+    await insightFor(workspaceId, 3);
+    const { overrideComplexity } = await import('../../src/insights/store');
+    await overrideComplexity(db(), workspaceId, pullRequestIds[0]!, 5, memberId);
+
+    // A correction is a decision, not an estimate. No run may overwrite it, so none is dispatched.
     const outcome = await requestInsight(db(), {
       workspaceId,
       pullRequestId: pullRequestIds[0]!,

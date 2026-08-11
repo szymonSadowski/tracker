@@ -23,20 +23,26 @@
  *     one, and against the claim otherwise — never on the floor.
  */
 import 'server-only';
+import { RUN_TTL_MS } from '../db/claim-window';
 import type { Queryable } from '../db/driver';
 import type { AiFeature } from './provider';
 
 /**
- * How long a dispatched run may stay unresolved before its claim is reclaimed.
+ * When a claim goes stale lives in `db/claim-window`, not here.
  *
- * Sized for the batch path: Anthropic Message Batches are documented to complete within 24 hours,
- * so anything older than that has not been collected and is not going to be.
+ * It is the same rule for the write side, eligibility, and the read surfaces — and the read
+ * surfaces are in `src/analysis`, which must not import this module because this module is behind
+ * the credential boundary (design D10). Sized for the batch path either way: Anthropic Message
+ * Batches are documented to complete within 24 hours, so anything older has not been collected and
+ * is not going to be.
  */
-export const RUN_TTL_MS = 26 * 3600_000;
+export { observedStatus, reclaimBefore, unclaimedClause, RUN_TTL_MS } from '../db/claim-window';
 
 interface ClaimTable {
   name: string;
   versionColumn: string;
+  /** The status a delivered success carries. A claim never overwrites one; see `claimForRun`. */
+  successStatus: string;
   /** Set to NULL when a claim replaces an earlier result, so a stale value cannot be read. */
   clearedOnClaim: readonly string[];
   /** Non-null resets, as `column = literal`. */
@@ -48,6 +54,7 @@ const TABLES: Record<AiFeature, ClaimTable> = {
   insights: {
     name: 'pr_insights',
     versionColumn: 'insight_version',
+    successStatus: 'insighted',
     clearedOnClaim: [
       'complexity_score',
       'complexity_band',
@@ -60,6 +67,7 @@ const TABLES: Record<AiFeature, ClaimTable> = {
   classification: {
     name: 'pr_classifications',
     versionColumn: 'classification_version',
+    successStatus: 'classified',
     clearedOnClaim: ['work_type', 'confidence', 'rationale', 'failure_reason'],
     resetOnClaim: [],
   },
@@ -76,6 +84,16 @@ export interface ClaimInput {
  *
  * Two things become true: the feature's eligibility query will not select them again while the run
  * is outstanding, and a second request for the same row finds the claim and costs nothing.
+ *
+ * **A claim never destroys an answer.** A row that already holds a delivered success keeps it —
+ * status, value, and all — and gains only the claim columns, so the pull request goes on showing
+ * the insight it has while a re-analysis of it is outstanding. The previous version cleared those
+ * columns unconditionally and set `status = 'pending'`, which was harmless while a claim could only
+ * ever land on a row with nothing in it, and became data loss the moment a row with an insight
+ * could be asked about again: the old answer was gone before the model was called, and a run that
+ * then failed or never returned left the pull request with neither the new insight nor the old one.
+ *
+ * A failed or pending row carries nothing worth keeping, so it is still cleared and re-claimed.
  */
 export async function claimForRun(
   db: Queryable,
@@ -86,8 +104,18 @@ export async function claimForRun(
   inputs: readonly ClaimInput[],
 ): Promise<void> {
   const table = TABLES[feature];
-  const cleared = table.clearedOnClaim.map((column) => `${column} = NULL`);
-  const resets = [...cleared, ...table.resetOnClaim].join(',\n             ');
+  // `delivered` is the row as it stands, before this claim touches it.
+  const delivered = `${table.name}.status = '${table.successStatus}'`;
+  const keep = (column: string, otherwise: string) =>
+    `${column} = CASE WHEN ${delivered} THEN ${table.name}.${column} ELSE ${otherwise} END`;
+  const resets = [
+    keep('status', `'pending'`),
+    ...table.clearedOnClaim.map((column) => keep(column, 'NULL')),
+    ...table.resetOnClaim.map((reset) => {
+      const [column, value] = reset.split('=').map((part) => part.trim());
+      return keep(column!, value!);
+    }),
+  ].join(',\n             ');
 
   for (const input of inputs) {
     await db.query(
@@ -96,8 +124,7 @@ export async function claimForRun(
           dispatched_at)
        VALUES ($1,$2,'pending',$3,$4,$5, now())
        ON CONFLICT (workspace_id, pull_request_id) DO UPDATE
-         SET status = 'pending',
-             ${resets},
+         SET ${resets},
              content_hash = EXCLUDED.content_hash,
              ${table.versionColumn} = EXCLUDED.${table.versionColumn},
              run_id = EXCLUDED.run_id,
@@ -118,29 +145,14 @@ export async function isClaimed(
   now: Date = new Date(),
 ): Promise<boolean> {
   const { rows } = await db.query<{ claimed: boolean }>(
+    // The timestamp is the claim. A row showing an insight with a re-analysis outstanding is
+    // claimed just as firmly as an empty one, and asking again would pay for the same work twice.
     `SELECT true AS claimed FROM ${TABLES[feature].name}
-      WHERE workspace_id = $1 AND pull_request_id = $2 AND status = 'pending'
+      WHERE workspace_id = $1 AND pull_request_id = $2
         AND dispatched_at IS NOT NULL AND dispatched_at >= $3`,
     [workspaceId, pullRequestId, new Date(now.getTime() - RUN_TTL_MS)],
   );
   return rows.length > 0;
-}
-
-/**
- * The eligibility clause that respects claims, for a feature's `listEligible` query.
- *
- * A claim younger than the TTL holds the pull request; an older one has been abandoned by whatever
- * dispatched it and is reclaimed here. `alias` is how the feature's query names its result table.
- */
-export function unclaimedClause(alias: string, ttlParam: string): string {
-  return `(${alias}.status IS DISTINCT FROM 'pending'
-             OR ${alias}.dispatched_at IS NULL
-             OR ${alias}.dispatched_at < ${ttlParam})`;
-}
-
-/** The instant before which a claim counts as abandoned. */
-export function reclaimBefore(now: Date = new Date()): Date {
-  return new Date(now.getTime() - RUN_TTL_MS);
 }
 
 /**
@@ -151,8 +163,11 @@ export function reclaimBefore(now: Date = new Date()): Date {
  * A dispatch that *threw*, though, is known to have delivered nothing right now, and leaving its
  * pull requests behind a day-long claim would turn a brief provider outage into a day of silence.
  *
- * The claim row is removed rather than reverted: it overwrote whatever was there, and there is
- * nothing to revert to. The pull request returns to eligible, which is where it started.
+ * A claim over an empty row is removed rather than reverted: it held nothing, and the pull request
+ * returns to eligible, which is where it started. A claim over a row that already carried a
+ * delivered answer gives up only the claim — deleting that row would throw away a good insight
+ * because the *re*-analysis of it failed to dispatch, which is the opposite of what the caller
+ * asked for.
  */
 export async function releaseRun(
   db: Queryable,
@@ -160,9 +175,15 @@ export async function releaseRun(
   workspaceId: string,
   runId: string,
 ): Promise<void> {
+  const table = TABLES[feature];
   await db.query(
-    `DELETE FROM ${TABLES[feature].name}
-      WHERE workspace_id = $1 AND run_id = $2 AND status = 'pending'`,
+    `UPDATE ${table.name} SET run_id = NULL, dispatched_at = NULL, updated_at = now()
+      WHERE workspace_id = $1 AND run_id = $2 AND status = '${table.successStatus}'`,
+    [workspaceId, runId],
+  );
+  await db.query(
+    `DELETE FROM ${table.name}
+      WHERE workspace_id = $1 AND run_id = $2 AND status <> '${table.successStatus}'`,
     [workspaceId, runId],
   );
 }
@@ -184,8 +205,11 @@ export async function relabelRun(
 ): Promise<void> {
   if (fromRunId === toRunId) return;
   await db.query(
+    // Keyed on the claim itself, not on the status: a re-analysis claim sits on a row still
+    // showing `insighted`, and keying on the status would leave it labelled with a run id the
+    // collector never sees.
     `UPDATE ${TABLES[feature].name} SET run_id = $3, updated_at = now()
-      WHERE workspace_id = $1 AND run_id = $2 AND status = 'pending'`,
+      WHERE workspace_id = $1 AND run_id = $2 AND dispatched_at IS NOT NULL`,
     [workspaceId, fromRunId, toRunId],
   );
 }
@@ -202,7 +226,7 @@ export async function claimedByRun(
 ): Promise<string[]> {
   const { rows } = await db.query<{ pull_request_id: string }>(
     `SELECT pull_request_id FROM ${TABLES[feature].name}
-      WHERE workspace_id = $1 AND run_id = $2 AND status = 'pending'`,
+      WHERE workspace_id = $1 AND run_id = $2 AND dispatched_at IS NOT NULL`,
     [workspaceId, runId],
   );
   return rows.map((row) => row.pull_request_id);

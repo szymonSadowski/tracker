@@ -16,6 +16,7 @@ import {
   seedFile,
   seedPullRequest,
   seedRepository,
+  seedUser,
   seedWorkspace,
 } from '../helpers/factories';
 import { analyzePullRequest } from '../../src/analysis/service';
@@ -35,8 +36,10 @@ import {
 } from '../../src/insights/service';
 import {
   INSIGHT_RUN_TTL_MS,
+  isClaimed,
   listEligible,
   loadInsightSettings,
+  overrideComplexity,
   saveInsightSettings,
 } from '../../src/insights/store';
 
@@ -328,6 +331,140 @@ describe('the in-flight claim', () => {
     );
     // The table's invariant is unchanged by the new status: a success has a value, a claim has none.
     expect(rows[0]).toEqual({ status: 'pending', complexity_score: null });
+  });
+});
+
+/**
+ * Asking for a second opinion must not cost the first (spec: "An insight can be asked for again").
+ *
+ * A claim used to mean `status = 'pending'`, which meant writing one cleared the score. That was
+ * harmless while a claim could only land on an empty row, and became data loss the moment a row
+ * with an insight could be re-analyzed: the old answer was gone before the model was called, so a
+ * run that then failed or never returned left the pull request with neither.
+ */
+describe('asking for an insight again', () => {
+  async function stored(workspaceId: string) {
+    const { rows } = await db().query<{
+      status: string;
+      complexity_score: number | null;
+      description: string | null;
+    }>('SELECT status, complexity_score, description FROM pr_insights WHERE workspace_id = $1', [
+      workspaceId,
+    ]);
+    return rows[0]!;
+  }
+
+  async function firstInsight(workspaceId: string) {
+    const provider = new FakeSyncProvider((customId) => ({
+      customId,
+      status: 'ok' as const,
+      value: SCORED,
+    }));
+    await generateInsights(db(), workspaceId, deps(provider), {
+      pullRequestIds: (await listEligible(db(), workspaceId)).map((i) => i.pullRequestId),
+    });
+    expect((await stored(workspaceId)).complexity_score).toBe(3);
+  }
+
+  it('keeps the existing insight on screen while its replacement is outstanding', async () => {
+    const { workspaceId, pullRequestIds } = await scenario();
+    await firstInsight(workspaceId);
+
+    // A batch provider defers, so the claim is written and nothing has landed yet — the window in
+    // which the row used to go blank.
+    await generateInsights(db(), workspaceId, deps(new FakeBatchProvider()), { pullRequestIds });
+
+    const row = await stored(workspaceId);
+    expect(row.status).toBe('insighted');
+    expect(row.complexity_score).toBe(3);
+    expect(row.description).toBe(SCORED.description);
+  });
+
+  it('does not offer or dispatch a second run while one is outstanding', async () => {
+    const { workspaceId, pullRequestIds } = await scenario();
+    await firstInsight(workspaceId);
+    const provider = new FakeBatchProvider();
+    await generateInsights(db(), workspaceId, deps(provider), { pullRequestIds });
+
+    // The claim is the collapse, and it holds over a row that is still showing an answer.
+    expect(await isClaimed(db(), workspaceId, pullRequestIds[0]!)).toBe(true);
+    const second = await generateInsights(db(), workspaceId, deps(provider), { pullRequestIds });
+    expect(second.dispatched).toBe(0);
+    expect(provider.submitted).toHaveLength(1);
+  });
+
+  it('replaces the insight once the new result lands', async () => {
+    const { workspaceId, pullRequestIds } = await scenario();
+    await firstInsight(workspaceId);
+
+    const provider = new FakeSyncProvider((customId) => ({
+      customId,
+      status: 'ok' as const,
+      value: { ...SCORED, complexity: 5, description: 'Reworks the bucket refill.' },
+    }));
+    await generateInsights(db(), workspaceId, deps(provider), { pullRequestIds });
+
+    const row = await stored(workspaceId);
+    expect(row.complexity_score).toBe(5);
+    expect(row.description).toBe('Reworks the bucket refill.');
+  });
+
+  it('keeps the previous insight when the new run fails', async () => {
+    const { workspaceId, pullRequestIds } = await scenario();
+    await firstInsight(workspaceId);
+
+    const provider = new FakeSyncProvider((customId) => ({
+      customId,
+      status: 'ok' as const,
+      // Out of range: a failure, and one that must not degrade the row to absence.
+      value: { ...SCORED, complexity: 9 },
+    }));
+    await generateInsights(db(), workspaceId, deps(provider), { pullRequestIds });
+
+    const row = await stored(workspaceId);
+    expect(row.status).toBe('insighted');
+    expect(row.complexity_score).toBe(3);
+
+    // The attempt is still reported — a preserved insight does not hide that a refresh went wrong.
+    const { rows } = await db().query<{ failure_reason: string | null }>(
+      'SELECT failure_reason FROM pr_insights WHERE workspace_id = $1',
+      [workspaceId],
+    );
+    expect(rows[0]!.failure_reason).toMatch(/complexity score outside 1 to 5/);
+  });
+
+  it('keeps the previous insight when the new run never delivers', async () => {
+    const { workspaceId, pullRequestIds } = await scenario();
+    await firstInsight(workspaceId);
+    await generateInsights(db(), workspaceId, deps(new FakeBatchProvider()), { pullRequestIds });
+
+    // The batch is abandoned. The claim expires, and what it was covering is still there.
+    await db().query('UPDATE pr_insights SET dispatched_at = $1', [
+      new Date(Date.now() - INSIGHT_RUN_TTL_MS - 60_000),
+    ]);
+
+    const row = await stored(workspaceId);
+    expect(row.status).toBe('insighted');
+    expect(row.complexity_score).toBe(3);
+    // And it can be asked for again, rather than being stranded by the run that failed it.
+    expect(await isClaimed(db(), workspaceId, pullRequestIds[0]!)).toBe(false);
+  });
+
+  it('never re-analyzes a score an owner set by hand', async () => {
+    const { workspaceId, pullRequestIds } = await scenario();
+    await firstInsight(workspaceId);
+    const owner = await seedUser(db(), { login: 'owner' });
+    await overrideComplexity(db(), workspaceId, pullRequestIds[0]!, 5, owner.id);
+
+    const provider = new FakeSyncProvider((customId) => ({
+      customId,
+      status: 'ok' as const,
+      value: { ...SCORED, complexity: 1 },
+    }));
+    const outcome = await generateInsights(db(), workspaceId, deps(provider), { pullRequestIds });
+
+    expect(outcome.dispatched).toBe(0);
+    expect((await stored(workspaceId)).complexity_score).toBe(5);
   });
 });
 

@@ -746,14 +746,25 @@ td.absent {
 }
 
 /*
- * The analyze control sits beside the "unavailable" summary rather than inside it: a pull request
- * nobody has asked about is the state this button exists to change, and burying it behind a
- * disclosure triangle would hide the feature's only trigger (design D12).
+ * The analyze control leads rather than trails: a pull request nobody has asked about is the state
+ * this button exists to change, so it is the cell's content, not an accessory to the word
+ * "unavailable" (design D12). Anything else in here — a failure reason worth expanding — follows it.
  */
 .complexity-absent {
   display: flex;
   align-items: baseline;
   gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+/*
+ * The column is sized for the widest of the three states it must hold — a band chip with a
+ * description, a pending word, and this control — so none of them wraps at the list's normal
+ * widths. Without it the cell took whatever the other seven columns left over, which was less than
+ * the button.
+ */
+.complexity-column {
+  min-width: 9rem;
 }
 
 .analyze button {
@@ -763,6 +774,8 @@ td.absent {
   padding: 0.1rem 0.55rem;
   font: inherit;
   font-size: 0.75rem;
+  line-height: 1.4;
+  white-space: nowrap;
   color: var(--muted);
   cursor: pointer;
 }

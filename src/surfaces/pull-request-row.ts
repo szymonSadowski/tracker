@@ -21,7 +21,8 @@ export type ComplexityDisplay =
   | { kind: 'absent'; canAnalyze: boolean; failureReason: string | null }
   | {
       kind: 'insight';
-      canAnalyze: false;
+      /** True where it can be asked for again: permitted, not corrected, and nothing in flight. */
+      canAnalyze: boolean;
       band: string;
       score: number | null;
       description: string | null;
@@ -29,6 +30,8 @@ export type ComplexityDisplay =
       /** The insight was formed from part of the change; the row says so rather than implying all. */
       truncated: boolean;
       correctedByOwner: boolean;
+      /** A fresh run is outstanding. What is shown is the previous answer, still valid until replaced. */
+      reanalyzing: boolean;
     };
 
 /**
@@ -47,18 +50,29 @@ export function complexityDisplay(
     return {
       kind: 'absent',
       // Only where there is something to ask for: no insight, and none in flight.
-      canAnalyze: options.canRequest,
+      canAnalyze: options.canRequest && !pullRequest.insightInFlight,
       failureReason: pullRequest.insightFailureReason,
     };
   }
   return {
     kind: 'insight',
-    canAnalyze: false,
+    /**
+     * An insight can be asked for again (spec: "An insight can be asked for again"). A first
+     * result that reads wrong is otherwise permanent for everyone but an owner with a score to
+     * type, which is a correction, not a second look.
+     *
+     * Two exclusions. A human-corrected score is a decision, not an estimate, and no run may
+     * overwrite it. And a row already re-analyzing has a run outstanding — offering the control
+     * again would only invite paying twice for it.
+     */
+    canAnalyze:
+      options.canRequest && !pullRequest.complexityCorrected && !pullRequest.insightInFlight,
     band: pullRequest.complexityBand,
     score: pullRequest.complexityScore,
     description: pullRequest.description,
     rationale: pullRequest.scoreRationale,
     truncated: pullRequest.diffTruncated,
     correctedByOwner: pullRequest.complexityCorrected,
+    reanalyzing: pullRequest.insightInFlight,
   };
 }
