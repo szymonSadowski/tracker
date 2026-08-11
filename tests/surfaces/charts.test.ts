@@ -18,7 +18,7 @@ import {
   WorkMixView,
 } from '../../src/ui/metric-charts';
 import { LineChart, MAX_EVENT_MARKS, StackedBarChart, seriesEncoding } from '../../src/ui/charts';
-import { parseGranularity } from '../../src/ui/format';
+import { parseGranularity } from '../../src/ui/view-state';
 import type {
   ContributorThroughput,
   MergeEventSeries,

@@ -10,10 +10,14 @@ import 'server-only';
 import Anthropic from '@anthropic-ai/sdk';
 import { parseJsonOutput } from './result';
 import { supportsEffort } from './config';
-import type { AiOutcome, AiRequest, AiTask, BatchAiProvider } from './provider';
+import type { AiOutcome, AiProvider, AiRequest, AiTask, DeferredRun } from './provider';
 
-export class AnthropicProvider implements BatchAiProvider {
-  readonly kind = 'batch' as const;
+/**
+ * Batching is this adapter's business and nothing else's: `run` submits and defers, `resume`
+ * drains once the batch has ended. Above the seam that is one interface with a deferral, not a
+ * second kind of provider (design D2).
+ */
+export class AnthropicProvider implements AiProvider {
   readonly name = 'anthropic';
 
   private readonly client: Anthropic;
@@ -25,7 +29,11 @@ export class AnthropicProvider implements BatchAiProvider {
     this.client = options.client ?? new Anthropic(options.apiKey ? { apiKey: options.apiKey } : {});
   }
 
-  async submit(task: AiTask, requests: readonly AiRequest[]): Promise<{ batchId: string }> {
+  async run(
+    task: AiTask,
+    requests: readonly AiRequest[],
+    _onItem: (outcome: AiOutcome) => Promise<void>,
+  ): Promise<DeferredRun> {
     const batch = await this.client.messages.batches.create({
       requests: requests.map((request) => ({
         custom_id: request.customId,
@@ -55,19 +63,21 @@ export class AnthropicProvider implements BatchAiProvider {
         },
       })),
     });
-    return { batchId: batch.id };
+    // Nothing has been answered yet, so `onItem` is not called here. The batch id is the token
+    // the caller comes back with.
+    return { token: batch.id };
   }
 
-  async ended(batchId: string): Promise<boolean> {
+  async resume(
+    batchId: string,
+    onItem: (outcome: AiOutcome) => Promise<void>,
+  ): Promise<{ pending: boolean }> {
     const batch = await this.client.messages.batches.retrieve(batchId);
-    return batch.processing_status === 'ended';
-  }
+    if (batch.processing_status !== 'ended') return { pending: true };
 
-  async results(batchId: string): Promise<AiOutcome[]> {
-    const outcomes: AiOutcome[] = [];
     for await (const entry of await this.client.messages.batches.results(batchId)) {
       if (entry.result.type !== 'succeeded') {
-        outcomes.push({
+        await onItem({
           customId: entry.custom_id,
           status: 'failed',
           reason: `Batch request ${entry.result.type}`,
@@ -83,7 +93,7 @@ export class AnthropicProvider implements BatchAiProvider {
 
       const block = entry.result.message.content.find((item) => item.type === 'text');
       if (!block || block.type !== 'text') {
-        outcomes.push({
+        await onItem({
           customId: entry.custom_id,
           status: 'failed',
           reason: 'Model returned no text content',
@@ -91,8 +101,8 @@ export class AnthropicProvider implements BatchAiProvider {
         });
         continue;
       }
-      outcomes.push(parseJsonOutput(entry.custom_id, block.text, usage));
+      await onItem(parseJsonOutput(entry.custom_id, block.text, usage));
     }
-    return outcomes;
+    return { pending: false };
   }
 }

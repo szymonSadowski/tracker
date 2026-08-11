@@ -65,36 +65,48 @@ export type AiOutcome = AiSuccess | AiFailure;
 export type AiFeature = 'classification' | 'insights';
 
 /**
- * A provider that fulfils work as a batch — submit, wait, drain. Anthropic Message Batches are
- * half price and both features are latency-insensitive, so this shape is worth keeping.
+ * A run the provider has accepted but not yet answered.
+ *
+ * This is the whole of what a batch mechanism needs above the seam, and the reason there is one
+ * provider interface here rather than two. There used to be a `BatchAiProvider` and a
+ * `SyncAiProvider` on either side of a `kind` discriminant, and the batch half dragged a second
+ * control flow through every layer above it: two collect job types, two collect handlers, two
+ * collect entry points per feature, and a `kind` branch in the middle of the run module.
+ *
+ * A provider that answers in place returns nothing. A provider that batches returns a token, and
+ * everything above simply asks it again later with that token — one path, one job type, one
+ * handler, whichever kind of provider is configured.
  */
-export interface BatchAiProvider {
-  readonly kind: 'batch';
-  readonly name: string;
-  readonly model: string;
-  submit(task: AiTask, requests: readonly AiRequest[]): Promise<{ batchId: string }>;
-  /** True once the batch has finished processing. */
-  ended(batchId: string): Promise<boolean>;
-  results(batchId: string): Promise<AiOutcome[]>;
+export interface DeferredRun {
+  /** Opaque to every caller. The provider's own name for the work it accepted. */
+  token: string;
 }
 
-/**
- * A provider with no batch mechanism. It still never blocks a request path: the caller runs it
- * inside a queued job, and `run` reports each item through `onItem` as it lands so a crash
- * mid-chunk loses only the items that had not completed (spec: "Background work is interrupted").
- */
-export interface SyncAiProvider {
-  readonly kind: 'sync';
+export interface AiProvider {
   readonly name: string;
   readonly model: string;
+  /**
+   * Work these requests, reporting each result through `onItem` as it lands — so a crash mid-chunk
+   * loses only the items that had not completed (spec: "Background work is interrupted").
+   *
+   * Returns `undefined` once every request has been through `onItem`, or a {@link DeferredRun} when
+   * the provider has accepted the work and will answer later. A provider that defers must
+   * implement {@link AiProvider.resume}.
+   */
   run(
     task: AiTask,
     requests: readonly AiRequest[],
     onItem: (outcome: AiOutcome) => Promise<void>,
-  ): Promise<void>;
+  ): Promise<DeferredRun | undefined>;
+  /**
+   * Deliver a deferred run's results, if it has finished. `pending` means it has not, and the
+   * caller will ask again — the polling interval is the caller's business, not the provider's.
+   */
+  resume?(
+    token: string,
+    onItem: (outcome: AiOutcome) => Promise<void>,
+  ): Promise<{ pending: boolean }>;
 }
-
-export type AiProvider = BatchAiProvider | SyncAiProvider;
 
 /** Bounds on the synchronous path, from configuration (design D4). */
 export interface AiTransportBounds {

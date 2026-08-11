@@ -21,9 +21,10 @@ import {
   formatDate,
   formatDuration,
   PERIOD_OPTIONS,
-  parsePeriodDays,
   UNAVAILABLE,
 } from '@/ui/format';
+import { parsePeriodDays } from '@/ui/view-state';
+import { complexityDisplay } from '@/surfaces/pull-request-row';
 
 /**
  * One row's complexity (design D9, D12, spec: analytics-dashboard).
@@ -47,17 +48,17 @@ function ComplexityCell({
   workspaceId: string;
   isOwner: boolean;
 }) {
-  const pending = pullRequest.insightStatus === 'pending';
+  // Which of the three states this row is in, decided in `surfaces/pull-request-row` rather than
+  // in a ternary here. Rendering reads the answer; it does not make it.
+  const display = complexityDisplay(pullRequest, { canRequest });
 
-  // Shown only where there is something to ask for: no insight, and none in flight. Clicking it
-  // enqueues a job and returns — it never waits on a model (design D1, D12).
-  const analyze =
-    canRequest && !pending && pullRequest.complexityBand === null ? (
-      <form className="analyze" action={requestInsightAction.bind(null, workspaceId)}>
-        <input type="hidden" name="pullRequestId" value={pullRequest.id} />
-        <button type="submit">AI Analyze</button>
-      </form>
-    ) : null;
+  // Clicking this enqueues a job and returns — it never waits on a model (design D1, D12).
+  const analyze = display.canAnalyze ? (
+    <form className="analyze" action={requestInsightAction.bind(null, workspaceId)}>
+      <input type="hidden" name="pullRequestId" value={pullRequest.id} />
+      <button type="submit">AI Analyze</button>
+    </form>
+  ) : null;
   const override = isOwner ? (
     // A plain form posting a score to a server action, which re-checks owner access itself. The
     // control being rendered is not the authorization (design D10).
@@ -80,20 +81,19 @@ function ComplexityCell({
     </form>
   ) : null;
 
-  if (pullRequest.complexityBand === null) {
-    // *Pending* and *unavailable* are different claims: one says an insight is coming, the other
-    // says none is (spec: "An entry is awaiting its insight"). Under a request-driven trigger the
-    // difference is whether somebody asked — pending is a dispatched run, not a backlog position.
-    return pending ? (
-      <span className="muted">Pending</span>
-    ) : (
+  // *Pending* and *unavailable* are different claims: one says an insight is coming, the other
+  // says none is (spec: "An entry is awaiting its insight").
+  if (display.kind === 'pending') return <span className="muted">Pending</span>;
+
+  if (display.kind === 'absent') {
+    return (
       <div className="complexity-absent">
         <details className="complexity">
           <summary>{UNAVAILABLE}</summary>
           <div className="complexity-detail">
             <p className="muted">
               No insight is available for this pull request
-              {pullRequest.insightFailureReason ? `: ${pullRequest.insightFailureReason}` : '.'}
+              {display.failureReason ? `: ${display.failureReason}` : '.'}
             </p>
             {override}
           </div>
@@ -106,19 +106,17 @@ function ComplexityCell({
   return (
     <details className="complexity">
       <summary>
-        <span className={`chip band-${pullRequest.complexityBand}`}>
-          {pullRequest.complexityBand}
-        </span>{' '}
-        <span className="complexity-line">{pullRequest.description}</span>
+        <span className={`chip band-${display.band}`}>{display.band}</span>{' '}
+        <span className="complexity-line">{display.description}</span>
       </summary>
       <div className="complexity-detail">
-        <p>{pullRequest.description}</p>
+        <p>{display.description}</p>
         <p className="muted">
-          Complexity {pullRequest.complexityScore} of 5
-          {pullRequest.complexityCorrected ? ' — set by a workspace owner' : ''}
+          Complexity {display.score} of 5
+          {display.correctedByOwner ? ' — set by a workspace owner' : ''}
         </p>
-        {pullRequest.scoreRationale ? <p className="muted">{pullRequest.scoreRationale}</p> : null}
-        {pullRequest.diffTruncated ? (
+        {display.rationale ? <p className="muted">{display.rationale}</p> : null}
+        {display.truncated ? (
           <p className="muted">
             Formed from part of the change: some files or content were omitted by size limits or
             excluded paths.
@@ -237,7 +235,13 @@ export default async function PullRequestsPage({
         {bucket ? `in ${bucket.label}` : `in the last ${days} days`}
       </p>
 
-      <PeriodSelector days={days} options={PERIOD_OPTIONS} basePath={`/w/${workspaceId}/pulls`} />
+      {/* Through `link`, so choosing a period keeps the team, repository, author, state and
+          complexity filters rather than clearing them. */}
+      <PeriodSelector
+        days={days}
+        options={PERIOD_OPTIONS}
+        hrefFor={(option) => link({ period: String(option) })}
+      />
       <CoverageNotice
         periodStart={period.start}
         coverageStart={status.coverageStart}

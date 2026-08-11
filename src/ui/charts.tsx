@@ -13,6 +13,24 @@
 import Link from 'next/link';
 import type { ReactNode } from 'react';
 import { UNAVAILABLE } from './format';
+import {
+  hatchIdFor,
+  labelledIndices,
+  niceMax,
+  PLOT,
+  PlotSurface,
+  plotScale,
+  textureIdFor,
+} from './plot-frame';
+import {
+  SERIES_ENCODINGS,
+  seriesEncoding,
+  type LegendKind,
+  type SeriesEncoding,
+} from './series-encoding';
+
+export { SERIES_ENCODINGS, seriesEncoding };
+export type { LegendKind, SeriesEncoding };
 
 /** One bucket's worth of one series. `value: null` is absent — a gap, never a zero. */
 export interface ChartPoint {
@@ -27,57 +45,6 @@ export interface ChartPoint {
 export interface ChartSeries {
   name: string;
   points: ChartPoint[];
-}
-
-/**
- * One encoding per series, consumed by the marks *and* by the legend (design.md D2).
- *
- * The legend used to describe series by border-style while the bars distinguished them by fill
- * opacity, so nothing connected a legend entry to a segment. One descriptor is what keeps them
- * from drifting apart again: `key` names the encoding in both the mark's class and the swatch's,
- * so the correspondence is assertable rather than a matter of two files agreeing by habit.
- *
- * Opacity is kept *underneath* the texture rather than replaced by it: a sliver too small to show
- * a texture still differs in lightness. Lightness alone was the bug; lightness as a fallback is
- * not (spec: "Charts are readable without relying on color alone").
- */
-export interface SeriesEncoding {
-  /** Names the encoding in `chart-mark-<key>` and `chart-key-<key>`. */
-  key: string;
-  /** Stroke dash for line marks and for the legend's line swatch. */
-  dash?: string;
-  /** Suffix of the per-chart `<pattern>` id that fills area marks. */
-  texture: 'plain' | 'diagonal' | 'cross' | 'dots';
-  opacity: number;
-}
-
-export const SERIES_ENCODINGS: readonly SeriesEncoding[] = [
-  { key: 'primary', texture: 'plain', opacity: 1 },
-  { key: 'secondary', dash: '6 3', texture: 'diagonal', opacity: 0.85 },
-  { key: 'tertiary', dash: '1 3', texture: 'cross', opacity: 0.7 },
-  { key: 'quaternary', dash: '8 3 2 3', texture: 'dots', opacity: 0.55 },
-];
-
-/** The encoding for the nth series, wrapping so a chart with more series still draws. */
-export function seriesEncoding(index: number): SeriesEncoding {
-  return SERIES_ENCODINGS[index % SERIES_ENCODINGS.length]!;
-}
-
-/** Whether a chart's marks are strokes or fills, so its legend can show the same thing. */
-export type LegendKind = 'line' | 'fill';
-
-const VIEW_WIDTH = 720;
-const VIEW_HEIGHT = 220;
-const PADDING = { top: 12, right: 12, bottom: 28, left: 44 };
-
-/** Horizontal gridlines above the baseline, each carrying its value in the axis gutter. */
-const GRID_DIVISIONS = 4;
-
-function niceMax(values: readonly number[]): number {
-  const max = Math.max(0, ...values);
-  if (max === 0) return 1;
-  const magnitude = 10 ** Math.floor(Math.log10(max));
-  return Math.ceil(max / magnitude) * magnitude;
 }
 
 /**
@@ -153,61 +120,6 @@ function Legend({
   );
 }
 
-/** SVG ids have to be unique within the document, so every chart namespaces its own. */
-function chartId(title: string): string {
-  return title.replace(/\W+/g, '-').toLowerCase();
-}
-
-/** The hatch uncovered buckets are filled with, defined once per chart. */
-function Hatch({ id }: { id: string }) {
-  return (
-    <defs>
-      <pattern
-        id={id}
-        width="6"
-        height="6"
-        patternUnits="userSpaceOnUse"
-        patternTransform="rotate(45)"
-      >
-        <rect width="6" height="6" fill="var(--bg)" />
-        <line x1="0" y1="0" x2="0" y2="6" stroke="var(--border)" strokeWidth="2" />
-      </pattern>
-    </defs>
-  );
-}
-
-/**
- * The series textures area marks are filled with, namespaced per chart as the hatch is. A genuine
- * texture survives greyscale and low-vision viewing in a way three steps of one accent's lightness
- * does not.
- */
-function SeriesTextures({ prefix }: { prefix: string }) {
-  return (
-    <defs>
-      {SERIES_ENCODINGS.map((encoding) => (
-        <pattern
-          key={encoding.key}
-          id={`${prefix}-${encoding.texture}`}
-          width="6"
-          height="6"
-          patternUnits="userSpaceOnUse"
-        >
-          <rect width="6" height="6" fill="var(--accent)" />
-          {encoding.texture === 'diagonal' ? (
-            <path d="M0,6 L6,0" stroke="var(--surface)" strokeWidth="1.5" />
-          ) : null}
-          {encoding.texture === 'cross' ? (
-            <path d="M0,6 L6,0 M0,0 L6,6" stroke="var(--surface)" strokeWidth="1.2" />
-          ) : null}
-          {encoding.texture === 'dots' ? (
-            <circle cx="3" cy="3" r="1.6" fill="var(--surface)" />
-          ) : null}
-        </pattern>
-      ))}
-    </defs>
-  );
-}
-
 export interface ChartFrameProps {
   title: string;
   description?: string;
@@ -261,30 +173,13 @@ export function LineChart({
   const values = series.flatMap((entry) =>
     entry.points.map((point) => point.value).filter((value): value is number => value !== null),
   );
-  const max = niceMax(values);
-  const plotWidth = VIEW_WIDTH - PADDING.left - PADDING.right;
-  const plotHeight = VIEW_HEIGHT - PADDING.top - PADDING.bottom;
-  const step = points.length === 1 ? plotWidth : plotWidth / (points.length - 1);
-  const x = (index: number) => PADDING.left + index * step;
-  const y = (value: number) => PADDING.top + plotHeight - (value / max) * plotHeight;
-  const hatchId = `hatch-${chartId(title)}`;
+  const scale = plotScale(niceMax(values));
+  const step = points.length === 1 ? scale.width : scale.width / (points.length - 1);
+  const x = (index: number) => PLOT.padding.left + index * step;
+  const y = scale.y;
+  const hatchId = hatchIdFor(title);
   const uncovered = points.filter((point) => point.uncovered).length;
-  // Gridlines give the plot a scale to read a point against. Two labels — the maximum and zero —
-  // leave everything between them to be estimated against nothing.
-  const gridValues = Array.from(
-    { length: GRID_DIVISIONS },
-    (_, i) => (max * (i + 1)) / GRID_DIVISIONS,
-  );
-  // Enough bucket labels to locate a point along the axis, thinned so they cannot collide. The
-  // last bucket is always labelled, and a label that would crowd it is dropped rather than drawn.
-  const labelStep = Math.max(1, Math.ceil(points.length / 6));
-  const labelled = points
-    .map((_, index) => index)
-    .filter(
-      (index) =>
-        index === points.length - 1 ||
-        (index % labelStep === 0 && points.length - 1 - index > labelStep / 2),
-    );
+  const labelled = labelledIndices(points.length);
 
   return (
     <ChartFrame
@@ -294,52 +189,38 @@ export function LineChart({
         note ?? (uncovered > 0 ? `${uncovered} bucket(s) fall outside recorded coverage.` : null)
       }
     >
-      <svg
-        className="chart-svg"
-        viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
-        preserveAspectRatio="xMidYMid meet"
-        role="img"
-        aria-label={`${title}. The underlying values follow in a table.`}
-      >
-        <Hatch id={hatchId} />
-        {/* Uncovered buckets are shaded before anything is drawn over them. */}
-        {points.map((point, index) =>
-          point.uncovered ? (
-            <rect
-              key={`u-${point.label}`}
-              x={x(index) - step / 2}
-              y={PADDING.top}
-              width={step}
-              height={plotHeight}
-              fill={`url(#${hatchId})`}
-            />
-          ) : null,
-        )}
-        {gridValues.map((value) => (
-          <g key={`g-${value}`}>
-            <line
-              className="chart-grid"
-              x1={PADDING.left}
-              y1={y(value)}
-              x2={VIEW_WIDTH - PADDING.right}
-              y2={y(value)}
-            />
-            <text x="4" y={y(value) + 4} className="chart-axis">
-              {format(value)}
-            </text>
-          </g>
+      <PlotSurface
+        title={title}
+        scale={scale}
+        format={format}
+        hatchId={hatchId}
+        underlay={
+          /* Uncovered buckets are shaded before anything is drawn over them. */
+          points.map((point, index) =>
+            point.uncovered ? (
+              <rect
+                key={`u-${point.label}`}
+                x={x(index) - step / 2}
+                y={PLOT.padding.top}
+                width={step}
+                height={scale.height}
+                fill={`url(#${hatchId})`}
+              />
+            ) : null,
+          )
+        }
+        axis={labelled.map((index) => (
+          <text
+            key={`x-${points[index]!.label}`}
+            x={x(index)}
+            y={PLOT.labelBaseline}
+            textAnchor={index === 0 ? 'start' : index === points.length - 1 ? 'end' : 'middle'}
+            className="chart-axis"
+          >
+            {points[index]!.label}
+          </text>
         ))}
-        <line
-          x1={PADDING.left}
-          y1={PADDING.top + plotHeight}
-          x2={VIEW_WIDTH - PADDING.right}
-          y2={PADDING.top + plotHeight}
-          stroke="var(--border)"
-        />
-        <text x="4" y={PADDING.top + plotHeight + 4} className="chart-axis">
-          0
-        </text>
-
+      >
         {series.map((entry, seriesIndex) => {
           const encoding = seriesEncoding(seriesIndex);
           // Each run of consecutive present values is its own path: the break between runs is the
@@ -399,9 +280,9 @@ export function LineChart({
             <Link key={`h-${point.label}`} href={point.href}>
               <rect
                 x={x(index) - step / 2}
-                y={PADDING.top}
+                y={PLOT.padding.top}
                 width={step}
-                height={plotHeight}
+                height={scale.height}
                 fill="transparent"
               >
                 <title>{`${point.label}: ${format(point.value)}`}</title>
@@ -409,19 +290,7 @@ export function LineChart({
             </Link>
           ) : null,
         )}
-
-        {labelled.map((index) => (
-          <text
-            key={`x-${points[index]!.label}`}
-            x={x(index)}
-            y={VIEW_HEIGHT - 8}
-            textAnchor={index === 0 ? 'start' : index === points.length - 1 ? 'end' : 'middle'}
-            className="chart-axis"
-          >
-            {points[index]!.label}
-          </text>
-        ))}
-      </svg>
+      </PlotSurface>
       <Legend series={series} kind="line" />
       <ValueTable caption={`${title} by bucket`} series={series} format={format} />
     </ChartFrame>
@@ -520,18 +389,18 @@ export function StepChart({
   }
 
   const span = Math.max(1, periodEnd.getTime() - periodStart.getTime());
-  const plotWidth = VIEW_WIDTH - PADDING.left - PADDING.right;
-  const plotHeight = VIEW_HEIGHT - PADDING.top - PADDING.bottom;
-  const max = niceMax(series.flatMap((entry) => entry.events.map((event) => event.value)));
+  const scale = plotScale(
+    niceMax(series.flatMap((entry) => entry.events.map((event) => event.value))),
+  );
   // A fraction of the period computed from two instants, so no calendar arithmetic happens here
   // and a daylight-saving boundary inside the period cannot shift a position.
   const x = (at: Date): number => {
     const fraction = (at.getTime() - periodStart.getTime()) / span;
-    return PADDING.left + Math.min(1, Math.max(0, fraction)) * plotWidth;
+    return PLOT.padding.left + Math.min(1, Math.max(0, fraction)) * scale.width;
   };
-  const y = (value: number): number => PADDING.top + plotHeight - (value / max) * plotHeight;
+  const y = scale.y;
   const round = (value: number): number => Math.round(value * 100) / 100;
-  const hatchId = `hatch-${chartId(title)}`;
+  const hatchId = hatchIdFor(title);
 
   const formatInstant = (at: Date): string =>
     new Intl.DateTimeFormat('en-GB', {
@@ -544,10 +413,6 @@ export function StepChart({
   const formatTick = (at: Date): string =>
     new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone }).format(at);
 
-  const gridValues = Array.from(
-    { length: GRID_DIVISIONS },
-    (_, i) => (max * (i + 1)) / GRID_DIVISIONS,
-  );
   const ticks = Array.from(
     { length: AXIS_TICKS },
     (_, i) => new Date(periodStart.getTime() + (span * i) / (AXIS_TICKS - 1)),
@@ -572,50 +437,36 @@ export function StepChart({
         )
       }
     >
-      <svg
-        className="chart-svg"
-        viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
-        preserveAspectRatio="xMidYMid meet"
-        role="img"
-        aria-label={`${title}. The underlying values follow in a table.`}
-      >
-        <Hatch id={hatchId} />
-        {uncoveredUntil ? (
-          <rect
-            x={PADDING.left}
-            y={PADDING.top}
-            width={Math.max(0, round(x(uncoveredUntil) - PADDING.left))}
-            height={plotHeight}
-            fill={`url(#${hatchId})`}
+      <PlotSurface
+        title={title}
+        scale={scale}
+        format={format}
+        hatchId={hatchId}
+        underlay={
+          uncoveredUntil ? (
+            <rect
+              x={PLOT.padding.left}
+              y={PLOT.padding.top}
+              width={Math.max(0, round(x(uncoveredUntil) - PLOT.padding.left))}
+              height={scale.height}
+              fill={`url(#${hatchId})`}
+            >
+              <title>Outside recorded coverage.</title>
+            </rect>
+          ) : null
+        }
+        axis={ticks.map((tick, index) => (
+          <text
+            key={`x-${tick.getTime()}`}
+            x={round(x(tick))}
+            y={PLOT.labelBaseline}
+            textAnchor={index === 0 ? 'start' : index === ticks.length - 1 ? 'end' : 'middle'}
+            className="chart-axis"
           >
-            <title>Outside recorded coverage.</title>
-          </rect>
-        ) : null}
-        {gridValues.map((value) => (
-          <g key={`g-${value}`}>
-            <line
-              className="chart-grid"
-              x1={PADDING.left}
-              y1={y(value)}
-              x2={VIEW_WIDTH - PADDING.right}
-              y2={y(value)}
-            />
-            <text x="4" y={y(value) + 4} className="chart-axis">
-              {format(value)}
-            </text>
-          </g>
+            {formatTick(tick)}
+          </text>
         ))}
-        <line
-          x1={PADDING.left}
-          y1={PADDING.top + plotHeight}
-          x2={VIEW_WIDTH - PADDING.right}
-          y2={PADDING.top + plotHeight}
-          stroke="var(--border)"
-        />
-        <text x="4" y={PADDING.top + plotHeight + 4} className="chart-axis">
-          0
-        </text>
-
+      >
         {series.map((entry, seriesIndex) => {
           const encoding = seriesEncoding(seriesIndex);
           // Horizontal to the event, then vertical to its new value. Written as H and V rather
@@ -673,18 +524,7 @@ export function StepChart({
           );
         })}
 
-        {ticks.map((tick, index) => (
-          <text
-            key={`x-${tick.getTime()}`}
-            x={round(x(tick))}
-            y={VIEW_HEIGHT - 8}
-            textAnchor={index === 0 ? 'start' : index === ticks.length - 1 ? 'end' : 'middle'}
-            className="chart-axis"
-          >
-            {formatTick(tick)}
-          </text>
-        ))}
-      </svg>
+      </PlotSurface>
       <Legend series={series} kind="line" />
       {/*
        * One row per event, not per bucket: this is what a screen reader reads instead of the SVG,
@@ -772,29 +612,15 @@ export function StackedBarChart({
   const totals = points.map((_, index) =>
     series.reduce((sum, entry) => sum + (entry.points[index]?.value ?? 0), 0),
   );
-  const ceiling = max ?? niceMax(totals);
-  const plotWidth = VIEW_WIDTH - PADDING.left - PADDING.right;
-  const plotHeight = VIEW_HEIGHT - PADDING.top - PADDING.bottom;
-  const slot = plotWidth / points.length;
+  const scale = plotScale(max ?? niceMax(totals));
+  const ceiling = scale.max;
+  const slot = scale.width / points.length;
   const barWidth = Math.max(2, slot * 0.7);
-  const id = chartId(title);
-  const hatchId = `hatch-${id}`;
-  const textureId = `texture-${id}`;
+  const hatchId = hatchIdFor(title);
+  const textureId = textureIdFor(title);
   const uncovered = points.filter((point) => point.uncovered).length;
   const marked = new Set(threshold?.marked ?? []);
-  const y = (value: number) => PADDING.top + plotHeight - (value / ceiling) * plotHeight;
-  const gridValues = Array.from(
-    { length: GRID_DIVISIONS },
-    (_, i) => (ceiling * (i + 1)) / GRID_DIVISIONS,
-  );
-  const labelStep = Math.max(1, Math.ceil(points.length / 6));
-  const labelled = points
-    .map((_, index) => index)
-    .filter(
-      (index) =>
-        index === points.length - 1 ||
-        (index % labelStep === 0 && points.length - 1 - index > labelStep / 2),
-    );
+  const labelled = labelledIndices(points.length);
 
   return (
     <ChartFrame
@@ -804,40 +630,34 @@ export function StackedBarChart({
         note ?? (uncovered > 0 ? `${uncovered} bucket(s) fall outside recorded coverage.` : null)
       }
     >
-      <svg
-        className="chart-svg"
-        viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
-        preserveAspectRatio="xMidYMid meet"
-        role="img"
-        aria-label={`${title}. The underlying values follow in a table.`}
-      >
-        <Hatch id={hatchId} />
-        <SeriesTextures prefix={textureId} />
-        {/* Drawn under the bars: a scale to read a segment's height against. */}
-        {gridValues.map((value) => (
-          <g key={`g-${value}`}>
-            <line
-              className="chart-grid"
-              x1={PADDING.left}
-              y1={y(value)}
-              x2={VIEW_WIDTH - PADDING.right}
-              y2={y(value)}
-            />
-            <text x="4" y={y(value) + 4} className="chart-axis">
-              {format(value)}
-            </text>
-          </g>
+      <PlotSurface
+        title={title}
+        scale={scale}
+        format={format}
+        hatchId={hatchId}
+        textureId={textureId}
+        axis={labelled.map((index) => (
+          <text
+            key={`x-${points[index]!.label}`}
+            x={PLOT.padding.left + index * slot + slot / 2}
+            y={PLOT.labelBaseline}
+            textAnchor="middle"
+            className="chart-axis"
+          >
+            {points[index]!.label}
+          </text>
         ))}
+      >
         {points.map((point, index) => {
-          const left = PADDING.left + index * slot + (slot - barWidth) / 2;
+          const left = PLOT.padding.left + index * slot + (slot - barWidth) / 2;
           if (point.uncovered) {
             return (
               <rect
                 key={`u-${point.label}`}
                 x={left}
-                y={PADDING.top}
+                y={PLOT.padding.top}
                 width={barWidth}
-                height={plotHeight}
+                height={scale.height}
                 fill={`url(#${hatchId})`}
               />
             );
@@ -850,14 +670,14 @@ export function StackedBarChart({
             // must not converge on the same picture.
             if (value === null || value === undefined) return null;
             const encoding = seriesEncoding(seriesIndex);
-            const scaled = (value / ceiling) * plotHeight;
+            const scaled = (value / ceiling) * scale.height;
             const height = value === 0 ? 0 : Math.max(MIN_SEGMENT_HEIGHT, scaled);
             const rect = (
               <rect
                 key={`${entry.name}-${point.label}`}
                 className={`chart-mark chart-mark-${encoding.key}`}
                 x={left}
-                y={PADDING.top + plotHeight - offset - height}
+                y={scale.baseline - offset - height}
                 width={barWidth}
                 height={Math.max(0, height)}
                 fill={`url(#${textureId}-${encoding.texture})`}
@@ -880,7 +700,7 @@ export function StackedBarChart({
                 // below says how far above the threshold it sits (design.md D5).
                 <path
                   className="chart-bucket-mark"
-                  d={`M${left + barWidth / 2},${PADDING.top + 9} l4,-7 l-8,0 z`}
+                  d={`M${left + barWidth / 2},${PLOT.padding.top + 9} l4,-7 l-8,0 z`}
                   fill="var(--warn)"
                 >
                   <title>{`${point.label} is at or above the ${threshold!.label}.`}</title>
@@ -900,10 +720,10 @@ export function StackedBarChart({
           <g>
             <line
               className="chart-threshold"
-              x1={PADDING.left}
-              y1={PADDING.top + plotHeight - (threshold.value / ceiling) * plotHeight}
-              x2={VIEW_WIDTH - PADDING.right}
-              y2={PADDING.top + plotHeight - (threshold.value / ceiling) * plotHeight}
+              x1={PLOT.padding.left}
+              y1={scale.y(threshold.value)}
+              x2={PLOT.viewWidth - PLOT.padding.right}
+              y2={scale.y(threshold.value)}
             >
               <title>{`${threshold.label}: ${format(threshold.value)}`}</title>
             </line>
@@ -915,34 +735,13 @@ export function StackedBarChart({
             <text
               className="chart-axis chart-threshold-label"
               x="4"
-              y={PADDING.top + plotHeight - (threshold.value / ceiling) * plotHeight - 3}
+              y={scale.y(threshold.value) - 3}
             >
               {format(threshold.value)}
             </text>
           </g>
         ) : null}
-        <line
-          x1={PADDING.left}
-          y1={PADDING.top + plotHeight}
-          x2={VIEW_WIDTH - PADDING.right}
-          y2={PADDING.top + plotHeight}
-          stroke="var(--border)"
-        />
-        <text x="4" y={PADDING.top + plotHeight + 4} className="chart-axis">
-          0
-        </text>
-        {labelled.map((index) => (
-          <text
-            key={`x-${points[index]!.label}`}
-            x={PADDING.left + index * slot + slot / 2}
-            y={VIEW_HEIGHT - 8}
-            textAnchor="middle"
-            className="chart-axis"
-          >
-            {points[index]!.label}
-          </text>
-        ))}
-      </svg>
+      </PlotSurface>
       <Legend series={series} kind="fill" />
       <ValueTable caption={`${title} by bucket`} series={series} format={format} />
     </ChartFrame>
@@ -1044,23 +843,25 @@ export function BenchmarkTier({
 }
 
 /** Day / week / month, re-bucketing the same period rather than changing it. */
+/**
+ * The granularity chips. As with `PeriodSelector`, the link comes from the view state rather than
+ * from a query fragment assembled here, so choosing a granularity cannot drop another field.
+ */
 export function GranularitySelector({
   granularity,
-  basePath,
-  query,
+  hrefFor,
 }: {
   granularity: string;
-  basePath: string;
-  query: string;
+  hrefFor: (granularity: 'day' | 'week' | 'month') => string;
 }) {
   return (
     <div className="period">
       <span className="muted">Granularity:</span>
-      {['day', 'week', 'month'].map((option) => (
+      {(['day', 'week', 'month'] as const).map((option) => (
         <Link
           key={option}
           className={option === granularity ? 'chip chip-active' : 'chip'}
-          href={`${basePath}?${query}&granularity=${option}`}
+          href={hrefFor(option)}
         >
           {option}
         </Link>

@@ -24,11 +24,10 @@ import {
   formatDate,
   formatDuration,
   PERIOD_OPTIONS,
-  parseGranularity,
-  parsePeriodDays,
   trend,
   UNAVAILABLE,
 } from '@/ui/format';
+import { chartView } from '@/ui/view-state';
 import { GranularitySelector } from '@/ui/charts';
 import {
   ChurnChart,
@@ -62,7 +61,15 @@ export default async function PersonalPage({
   const { access, session } = await loadWorkspacePage(workspaceId);
   const scope = workspaceScope(db(), workspaceId);
 
-  const days = parsePeriodDays(periodParam);
+  // One reading of the URL, and the source of every link below (see `ui/view-state`). Each
+  // control here used to rebuild the query itself, and this surface's granularity chips dropped
+  // the churn unit whenever they were used; there is one builder now, so they cannot.
+  const view = chartView(`/w/${workspaceId}/me`, {
+    period: periodParam,
+    granularity: granularityParam,
+    churn: churnParam,
+  });
+  const days = view.days;
   const period = periodOfDays(days);
   const [contributor, status] = await Promise.all([
     contributorForUser(db(), workspaceId, session.user),
@@ -79,7 +86,11 @@ export default async function PersonalPage({
     return (
       <main>
         <h1>My work</h1>
-        <PeriodSelector days={days} options={PERIOD_OPTIONS} basePath={`/w/${workspaceId}/me`} />
+        <PeriodSelector
+          days={days}
+          options={PERIOD_OPTIONS}
+          hrefFor={(option) => view.href({ days: option })}
+        />
         <CoverageNotice {...coverage} />
         <ColdStart title="No activity recorded for your account yet">
           Nothing in the selected repositories has been authored or reviewed by {session.user.login}{' '}
@@ -95,7 +106,7 @@ export default async function PersonalPage({
     contributorId: contributor.id,
   };
   // The bucket a chart point stands for, as one's own pull requests.
-  const drillThrough = `/w/${workspaceId}/pulls?period=${days}&author=${contributor.id}`;
+  const drillThrough = view.drillThrough(`/w/${workspaceId}/pulls`, { author: contributor.id });
   // The same rollup layer the team view reads, scoped to one contributor: their own values, with
   // no comparison set (design.md D10). Independent reads go together (design.md D2); the series
   // and the distribution wait only because they need the settings.
@@ -106,8 +117,8 @@ export default async function PersonalPage({
     loadMetricSettings(db(), workspaceId),
     listCoverage(db(), workspaceId, { repositoryIds: access.visibleRepositoryIds }),
   ]);
-  const granularity = parseGranularity(granularityParam, days);
-  const churnAbsolute = churnParam === 'lines';
+  const granularity = view.granularity;
+  const churnAbsolute = view.churnAbsolute;
   const churnCoverage = coverageStart(
     coverageRecords.filter((record) => record.dataClass === 'file_diffs'),
     access.visibleRepositoryIds,
@@ -136,7 +147,11 @@ export default async function PersonalPage({
     <main>
       <h1>My work</h1>
       <p className="muted">Signed in as {session.user.login}</p>
-      <PeriodSelector days={days} options={PERIOD_OPTIONS} basePath={`/w/${workspaceId}/me`} />
+      <PeriodSelector
+          days={days}
+          options={PERIOD_OPTIONS}
+          hrefFor={(option) => view.href({ days: option })}
+        />
       <CoverageNotice {...coverage} />
 
       <div className="cards">
@@ -159,8 +174,7 @@ export default async function PersonalPage({
         aside={
           <GranularitySelector
             granularity={granularity}
-            basePath={`/w/${workspaceId}/me`}
-            query={`period=${days}`}
+            hrefFor={(option) => view.href({ granularity: option })}
           />
         }
       >
@@ -193,9 +207,7 @@ export default async function PersonalPage({
           absolute={churnAbsolute}
           coveredFrom={churnCoverage.start}
           reworkRecencyDays={settings.reworkRecencyDays}
-          toggleHref={`/w/${workspaceId}/me?period=${days}&granularity=${granularity}&churn=${
-            churnAbsolute ? 'shares' : 'lines'
-          }`}
+          toggleHref={view.href({ churn: churnAbsolute ? 'shares' : 'lines' })}
         />
         <CommitActivityChart buckets={buckets} filterNote="Your commits on default branches." />
         <DistributionView

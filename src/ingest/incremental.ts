@@ -14,14 +14,14 @@ import type {
 } from '../github/rest';
 import type { RateLimitTracker } from '../github/rate-limit';
 import { enqueue } from '../jobs/queue';
+import { fanOutToRepositories } from './fan-out';
 import {
   finishSyncRun,
   getRepository,
   listRepositories,
-  recordSyncFailure,
-  recordSyncSuccess,
   startSyncRun,
 } from '../repositories/store';
+import { recordSync } from '../repositories/lifecycle';
 import { mapRestPullRequest } from './rest-map';
 import { persistPullRequest } from './normalize';
 
@@ -154,7 +154,7 @@ export async function runIncrementalSync(
       if (passedWindow || listed.length < SYNC_PAGE_SIZE) break;
     }
 
-    await recordSyncSuccess(database, repository.id, now);
+    await recordSync(database, repository.id, { kind: 'succeeded', syncedThrough: now });
     await finishSyncRun(database, syncRunId, {
       status: 'succeeded',
       pullRequestsSeen: pullRequests,
@@ -167,7 +167,7 @@ export async function runIncrementalSync(
       pullRequestsSeen: pullRequests,
       error: message,
     });
-    await recordSyncFailure(database, repository.id, message);
+    await recordSync(database, repository.id, { kind: 'failed', error: message });
     throw error;
   }
 }
@@ -180,20 +180,10 @@ export async function enqueueWorkspaceSyncs(
   database: Database,
   workspaceId: string,
 ): Promise<number> {
-  return database.transaction(async (tx) => {
-    const repositories = await listRepositories(tx, workspaceId, { inScopeOnly: true });
-    let enqueued = 0;
-    for (const repository of repositories) {
-      if (repository.backfillState !== 'complete') continue;
-      const job = await enqueue(tx, {
-        workspaceId,
-        type: 'repository.incremental_sync',
-        payload: { repositoryId: repository.id, reason: 'schedule' },
-        dedupeKey: `sync:${repository.id}`,
-      });
-      if (job) enqueued++;
-    }
-    return enqueued;
+  return fanOutToRepositories(database, workspaceId, {
+    type: 'repository.incremental_sync',
+    keyPrefix: 'sync',
+    payload: (repository) => ({ repositoryId: repository.id, reason: 'schedule' }),
   });
 }
 

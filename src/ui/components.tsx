@@ -90,16 +90,22 @@ export function SizeDistribution({ distribution }: { distribution: Record<string
   );
 }
 
+/**
+ * The period chips.
+ *
+ * `hrefFor` rather than a base path and a query fragment: a control that assembles its own query
+ * string can only carry the state whoever wrote it remembered, and these used to carry the period
+ * alone — so choosing a period silently reset the granularity and the churn unit. The view state
+ * builds the link now (see `ui/view-state`), and this component only says which option is current.
+ */
 export function PeriodSelector({
   days,
   options,
-  basePath,
-  extraQuery = '',
+  hrefFor,
 }: {
   days: number;
   options: readonly number[];
-  basePath: string;
-  extraQuery?: string;
+  hrefFor: (days: number) => string;
 }) {
   return (
     <div className="period">
@@ -108,7 +114,7 @@ export function PeriodSelector({
         <Link
           key={option}
           className={option === days ? 'chip chip-active' : 'chip'}
-          href={`${basePath}?period=${option}${extraQuery}`}
+          href={hrefFor(option)}
         >
           {option} days
         </Link>

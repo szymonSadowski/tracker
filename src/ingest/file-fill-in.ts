@@ -14,10 +14,10 @@ import type { GitHubRestClient } from '../github/rest';
 import type { RateLimitTracker } from '../github/rate-limit';
 import { RetryableError } from '../jobs/errors';
 import { enqueue } from '../jobs/queue';
+import { fanOutToRepositories } from './fan-out';
 import {
   finishSyncRun,
   getRepository,
-  listRepositories,
   startSyncRun,
 } from '../repositories/store';
 import { mapGraphQLReviewComments } from './graphql-map';
@@ -199,26 +199,23 @@ export async function enqueueWorkspaceFileFillIn(
   database: Database,
   workspaceId: string,
 ): Promise<number> {
-  return database.transaction(async (tx) => {
-    const repositories = await listRepositories(tx, workspaceId, { inScopeOnly: true });
-    let enqueued = 0;
-    for (const repository of repositories) {
+  return fanOutToRepositories(database, workspaceId, {
+    type: 'repository.file_fill_in',
+    keyPrefix: 'file_fill_in',
+    priority: FILL_IN_JOB_PRIORITY,
+    // The fill-in works over pull requests already stored, so it has useful work to do while the
+    // backfill is still bringing the rest in — and doing it then is what keeps churn coverage from
+    // trailing a long backfill by its whole duration.
+    duringBackfill: 'fills already-ingested pull requests, which exist before backfill completes',
+    payload: async (repository, tx) => {
+      // Nothing to fill is not the same as not eligible: skip without claiming a dedupe key.
       const { rows } = await tx.query<{ pending: number }>(
         `SELECT count(*)::int AS pending
            FROM pull_requests
           WHERE workspace_id = $1 AND repository_id = $2 AND files_ingested_at IS NULL`,
         [workspaceId, repository.id],
       );
-      if (rows[0]!.pending === 0) continue;
-      const job = await enqueue(tx, {
-        workspaceId,
-        type: 'repository.file_fill_in',
-        payload: { repositoryId: repository.id },
-        dedupeKey: `file_fill_in:${repository.id}`,
-        priority: FILL_IN_JOB_PRIORITY,
-      });
-      if (job) enqueued++;
-    }
-    return enqueued;
+      return rows[0]!.pending === 0 ? undefined : { repositoryId: repository.id };
+    },
   });
 }

@@ -23,7 +23,7 @@ import { analyzePullRequest } from '../../src/analysis/service';
 import { workMixSeries } from '../../src/analysis/series';
 import { RateLimitTracker } from '../../src/github/rate-limit';
 import type { RestFile } from '../../src/github/rest';
-import type { AiOutcome, AiRequest, AiTask, SyncAiProvider } from '../../src/ai/provider';
+import type { AiOutcome, AiProvider, AiRequest, AiTask } from '../../src/ai/provider';
 import {
   ESTIMATED_CENTS_PER_INSIGHT,
   generateInsights,
@@ -34,8 +34,7 @@ import { listEligible, overrideComplexity, saveInsightSettings } from '../../src
 const db = databaseFixture();
 
 /** A provider that answers from a script and records what it was sent. No network. */
-class FakeProvider implements SyncAiProvider {
-  readonly kind = 'sync' as const;
+class FakeProvider implements AiProvider {
   readonly name = 'fake';
   readonly model = 'fake-model';
   seen: AiRequest[] = [];
@@ -49,6 +48,7 @@ class FakeProvider implements SyncAiProvider {
       this.seen.push(request);
       await onItem(this.answers(request.customId));
     }
+    return undefined;
   }
 }
 
@@ -78,7 +78,7 @@ const DEFAULT_FILES: RestFile[] = [
   },
 ];
 
-function deps(provider: SyncAiProvider, files: RestFile[] = DEFAULT_FILES) {
+function deps(provider: AiProvider, files: RestFile[] = DEFAULT_FILES) {
   return { provider, rest: restWith(files), rateLimit: new RateLimitTracker(200) };
 }
 

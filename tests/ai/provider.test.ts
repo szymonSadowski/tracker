@@ -24,12 +24,12 @@ import { AnthropicProvider } from '../../src/ai/anthropic';
 import { startRun, collectRun } from '../../src/ai/run';
 import { interpretResult, parseJsonOutput } from '../../src/ai/result';
 import { contentDigest } from '../../src/ai/hash';
-import type { AiOutcome, AiRequest, AiTask, BatchAiProvider } from '../../src/ai/provider';
+import type { AiOutcome, AiProvider, AiRequest, AiTask } from '../../src/ai/provider';
 import { countJobs } from '../../src/jobs/queue';
 import {
   classificationTask,
   MAX_TOKENS_PER_CLASSIFICATION,
-} from '../../src/classification/provider';
+} from '../../src/classification/service';
 import { MAX_TOKENS_PER_INSIGHT } from '../../src/insights/service';
 
 const db = databaseFixture();
@@ -122,7 +122,8 @@ describe('provider resolution', () => {
     );
 
     expect(provider).toBeInstanceOf(OpenAiCompatibleProvider);
-    expect(provider!.kind).toBe('sync');
+    // It answers in place: `run` delivers everything and defers nothing.
+    expect(provider!.resume).toBeUndefined();
     expect(provider!.model).toBe('m');
   });
 
@@ -130,7 +131,8 @@ describe('provider resolution', () => {
     const provider = resolveProvider('classification', config({ provider: 'anthropic', apiKey: 'k' }));
 
     expect(provider).toBeInstanceOf(AnthropicProvider);
-    expect(provider!.kind).toBe('batch');
+    // It batches, which above the seam is only visible as "it can be resumed".
+    expect(typeof provider!.resume).toBe('function');
     expect(provider!.model).toBe(DEFAULT_ANTHROPIC_MODEL);
   });
 
@@ -345,9 +347,9 @@ describe('the Anthropic adapter', () => {
     };
     const provider = new AnthropicProvider('test-model', { client: client as never });
 
-    const { batchId } = await provider.submit(TASK, [{ customId: 'a', content: 'the change' }]);
+    const deferred = await provider.run(TASK, [{ customId: 'a', content: 'the change' }], async () => {});
 
-    expect(batchId).toBe('batch_1');
+    expect(deferred).toEqual({ token: 'batch_1' });
     expect(created[0]).toMatchObject({
       requests: [
         {
@@ -365,8 +367,11 @@ describe('the Anthropic adapter', () => {
       ],
     });
 
-    expect(await provider.ended('batch_1')).toBe(true);
-    expect(await provider.results('batch_1')).toEqual([
+    const collected: AiOutcome[] = [];
+    expect(await provider.resume('batch_1', async (outcome) => void collected.push(outcome))).toEqual(
+      { pending: false },
+    );
+    expect(collected).toEqual([
       { customId: 'a', status: 'ok', value: { colour: 'blue' } },
       { customId: 'b', status: 'failed', reason: 'Batch request errored' },
     ]);
@@ -397,9 +402,10 @@ describe('token budgets leave room for thinking', () => {
       },
     };
 
-    await new AnthropicProvider('claude-sonnet-5', { client: client as never }).submit(
+    await new AnthropicProvider('claude-sonnet-5', { client: client as never }).run(
       classificationTask('claude-sonnet-5'),
       [{ customId: 'a', content: 'x' }],
+      async () => {},
     );
 
     expect(sent.max_tokens).toBe(MAX_TOKENS_PER_CLASSIFICATION);
@@ -419,9 +425,10 @@ describe('effort is sent only where it is accepted', () => {
         },
       },
     };
-    await new AnthropicProvider(model, { client: client as never }).submit(
+    await new AnthropicProvider(model, { client: client as never }).run(
       { ...TASK, model, effort: 'low' },
       [{ customId: 'a', content: 'x' }],
+      async () => {},
     );
     return created[0]!.requests[0]!.params.output_config;
   }
@@ -443,23 +450,21 @@ describe('effort is sent only where it is accepted', () => {
 });
 
 describe('starting a run', () => {
-  /** A batch provider that records submissions and can be told when its batch has ended. */
-  class FakeBatchProvider implements BatchAiProvider {
-    readonly kind = 'batch' as const;
+  /** A provider that defers, and can be told when its deferred run has finished. */
+  class FakeBatchProvider implements AiProvider {
     readonly name = 'fake-batch';
     readonly model = 'test-model';
     submitted: AiRequest[][] = [];
     hasEnded = false;
     constructor(private readonly answers: AiOutcome[] = []) {}
-    async submit(_task: AiTask, requests: readonly AiRequest[]) {
+    async run(_task: AiTask, requests: readonly AiRequest[]) {
       this.submitted.push([...requests]);
-      return { batchId: 'batch_1' };
+      return { token: 'batch_1' };
     }
-    async ended() {
-      return this.hasEnded;
-    }
-    async results() {
-      return this.answers;
+    async resume(_token: string, onItem: (outcome: AiOutcome) => Promise<void>) {
+      if (!this.hasEnded) return { pending: true };
+      for (const outcome of this.answers) await onItem(outcome);
+      return { pending: false };
     }
   }
 
@@ -476,10 +481,11 @@ describe('starting a run', () => {
       priority: 200,
     });
 
-    expect(handle).toMatchObject({ runId: 'batch_1', state: 'submitted', delivered: 0 });
+    expect(handle).toMatchObject({ runId: 'batch_1', state: 'submitted' });
     expect(seen).toEqual([]);
+    // One collect job type, whichever feature and whichever provider.
     expect(
-      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.collect_classifications' }),
+      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.collect_ai_run' }),
     ).toBe(1);
   });
 
@@ -493,7 +499,7 @@ describe('starting a run', () => {
       priority: 200,
     });
 
-    expect(pendingRun).toEqual({ delivered: 0, pending: true });
+    expect(pendingRun).toEqual({ pending: true });
   });
 
   it('delivers every result on a sync provider before returning', async () => {
@@ -519,11 +525,10 @@ describe('starting a run', () => {
     });
 
     expect(handle.state).toBe('completed');
-    expect(handle.delivered).toBe(2);
     expect(seen.map((outcome) => outcome.customId).sort()).toEqual(['a', 'b']);
     // Nothing is left outstanding, so there is nothing to collect later.
     expect(
-      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.collect_classifications' }),
+      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.collect_ai_run' }),
     ).toBe(0);
   });
 

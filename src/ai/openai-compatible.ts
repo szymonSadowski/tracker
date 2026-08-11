@@ -18,8 +18,8 @@ import {
   type AiOutcome,
   type AiRequest,
   type AiTask,
+  type AiProvider,
   type AiTransportBounds,
-  type SyncAiProvider,
 } from './provider';
 
 interface ChatCompletionResponse {
@@ -55,8 +55,7 @@ function instructionsFor(task: AiTask, mode: 'json_schema' | 'json_object'): str
   );
 }
 
-export class OpenAiCompatibleProvider implements SyncAiProvider {
-  readonly kind = 'sync' as const;
+export class OpenAiCompatibleProvider implements AiProvider {
   readonly name = 'openai-compatible';
 
   private readonly baseUrl: string;
@@ -94,7 +93,7 @@ export class OpenAiCompatibleProvider implements SyncAiProvider {
     task: AiTask,
     requests: readonly AiRequest[],
     onItem: (outcome: AiOutcome) => Promise<void>,
-  ): Promise<void> {
+  ): Promise<undefined> {
     // A shared cursor over the request list is the whole of the concurrency control: at most
     // `maxConcurrency` requests are in flight, and each worker takes the next item when it frees
     // up rather than working a fixed slice.
@@ -112,6 +111,8 @@ export class OpenAiCompatibleProvider implements SyncAiProvider {
       },
     );
     await Promise.all(workers);
+    // Everything has been delivered: there is nothing to come back for.
+    return undefined;
   }
 
   /**
