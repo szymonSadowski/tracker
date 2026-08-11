@@ -51,7 +51,16 @@ export interface JobPayloads {
    * because whether a provider defers is a property of the provider and not of the feature.
    * `token` is the provider's own name for the run and is opaque here.
    */
-  'workspace.collect_ai_run': { feature: 'insights' | 'classification'; token: string };
+  /**
+   * `poll` is which attempt in the chain this is, and it exists to keep the job's dedupe key
+   * changing. A key held by the running job collapses the successor it enqueues (see
+   * `enqueueCollect`), which silently ended every poll chain after one attempt.
+   */
+  'workspace.collect_ai_run': {
+    feature: 'insights' | 'classification';
+    token: string;
+    poll?: number;
+  };
   /** Retired; see the note in JOB_TYPES. Payload kept so a queued row still parses. */
   'workspace.collect_classifications': { batchId: string };
   /**

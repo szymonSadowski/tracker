@@ -39,19 +39,34 @@ export interface AiRunHandle {
   state: 'submitted' | 'completed';
 }
 
+/**
+ * Queue one poll of a deferred run.
+ *
+ * `poll` is in the dedupe key, and that is the whole point of it. Keying on `feature:token` alone
+ * looks right — one chain per batch — but a poll that finds the batch unfinished enqueues its own
+ * successor *while still running*, and a running job's key collapses anything enqueued against it
+ * (`jobs/queue.ts`: `ON CONFLICT … state IN ('pending','running') DO NOTHING`). The successor
+ * vanished, the job finished cleanly, and the batch was never collected again — every batch this
+ * ever submitted was polled exactly once, seconds after submission, when no batch is ever ready.
+ * `src/insights/service.ts` avoids the same trap for its own successor by keying on the run; this
+ * is that fix, one attempt at a time.
+ *
+ * Collapse is still what the key is for: two workers racing the *same* poll dedupe as before.
+ */
 async function enqueueCollect(
   database: Database,
   workspaceId: string,
   feature: AiFeature,
   token: string,
   priority: number,
+  poll: number,
   runAfter?: Date,
 ): Promise<void> {
   await enqueue(database, {
     workspaceId,
     type: 'workspace.collect_ai_run',
-    payload: { feature, token },
-    dedupeKey: `${feature}:${token}`,
+    payload: { feature, token, poll },
+    dedupeKey: `${feature}:${token}:${poll}`,
     priority,
     runAfter,
   });
@@ -76,7 +91,7 @@ export async function startRun(
     return { runId: `run:${spec.feature}:${Date.now()}`, state: 'completed' };
   }
 
-  await enqueueCollect(database, workspaceId, spec.feature, deferred.token, spec.priority);
+  await enqueueCollect(database, workspaceId, spec.feature, deferred.token, spec.priority, 0);
   return { runId: deferred.token, state: 'submitted' };
 }
 
@@ -95,7 +110,7 @@ export async function collectRun(
   workspaceId: string,
   provider: AiProvider,
   token: string,
-  spec: Pick<AiRunSpec, 'feature' | 'onResult' | 'priority'>,
+  spec: Pick<AiRunSpec, 'feature' | 'onResult' | 'priority'> & { poll?: number },
 ): Promise<CollectOutcome> {
   if (!provider.resume) {
     // The provider changed under a run that was already in flight. Nothing here can collect it;
@@ -111,6 +126,7 @@ export async function collectRun(
       spec.feature,
       token,
       spec.priority,
+      (spec.poll ?? 0) + 1,
       new Date(Date.now() + BATCH_POLL_INTERVAL_MS),
     );
   }

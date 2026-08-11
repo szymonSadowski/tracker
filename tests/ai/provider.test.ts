@@ -500,6 +500,62 @@ describe('starting a run', () => {
     });
 
     expect(pendingRun).toEqual({ pending: true });
+    // Reporting `pending` is not the same as scheduling the next poll. Asserting only the return
+    // value is what let the chain die silently in production for every batch ever submitted.
+    expect(
+      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.collect_ai_run' }),
+    ).toBe(1);
+  });
+
+  /**
+   * The successor must survive being enqueued *by a job that is itself running*, which is the only
+   * way a poll chain is ever extended. A dedupe key the running job already holds collapses its own
+   * successor (`ON CONFLICT … state IN ('pending','running') DO NOTHING`), so the chain ran exactly
+   * one poll — seconds after submission, when no batch is ready — and stopped, marked succeeded.
+   */
+  it('extends the poll chain even while the poll enqueueing it is still running', async () => {
+    const workspace = await seedWorkspace(db());
+    const provider = new FakeBatchProvider();
+
+    /*
+     * Poll 0 comes from `startRun` rather than being written here, so its dedupe key is whatever
+     * the code under test chooses. Hard-coding the key would make this test agree with itself: the
+     * bug is precisely that the successor's key matches its running parent's, and a fixture that
+     * supplies the parent key cannot show that.
+     */
+    await startRun(db(), workspace.id, provider, {
+      feature: 'classification',
+      task: TASK,
+      requests: [{ customId: 'a', content: 'x' }],
+      onResult: async () => {},
+      priority: 200,
+    });
+    await db().query(
+      `UPDATE jobs SET state = 'running' WHERE type = 'workspace.collect_ai_run'`,
+    );
+
+    const outcome = await collectRun(db(), workspace.id, provider, 'batch_1', {
+      feature: 'classification',
+      onResult: async () => {},
+      priority: 200,
+      poll: 0,
+    });
+
+    expect(outcome).toEqual({ pending: true });
+    expect(
+      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.collect_ai_run' }),
+    ).toBe(2);
+
+    // And the collapse the key still exists for: two workers racing the same poll make one job.
+    await collectRun(db(), workspace.id, provider, 'batch_1', {
+      feature: 'classification',
+      onResult: async () => {},
+      priority: 200,
+      poll: 0,
+    });
+    expect(
+      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.collect_ai_run' }),
+    ).toBe(2);
   });
 
   it('delivers every result on a sync provider before returning', async () => {

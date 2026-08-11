@@ -266,14 +266,14 @@ export function createHandlers(deps: HandlerDeps = REAL_DEPS): HandlerRegistry {
      * provider's business, and no longer visible as a second job type per feature.
      */
     'workspace.collect_ai_run': async (ctx) => {
-      const { feature, token } = ctx.payload;
+      const { feature, token, poll } = ctx.payload;
       const provider = deps.resolveProvider(feature);
       if (!provider) return ctx.log('collect skipped', { reason: 'unconfigured', feature });
       const outcome =
         feature === 'insights'
-          ? await collectInsights(ctx.db, ctx.workspaceId, token, { provider })
-          : await collectClassificationBatch(ctx.db, ctx.workspaceId, token, { provider });
-      ctx.log('run collected', { ...outcome, feature, token });
+          ? await collectInsights(ctx.db, ctx.workspaceId, token, { provider, poll })
+          : await collectClassificationBatch(ctx.db, ctx.workspaceId, token, { provider, poll });
+      ctx.log('run collected', { ...outcome, feature, token, poll: poll ?? 0 });
     },
 
     /*

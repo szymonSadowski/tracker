@@ -155,12 +155,15 @@
       insights module; update `docs/deploy.md` with provider configuration, the spend bound, and the
       source-transmission note
 - [x] 7.3 Run `npm run lint`, `npm run typecheck`, and `npm test`
-- [ ] 7.4 Enable insights on one workspace against OpenLLM over a bounded backlog with a spend bound
-      set, then hand-check a sample against the pull requests — that scores are sensible, that no
-      description strays into review, and what the `diff_truncated` rate is — before enabling more
-      (design migration step 8). **Attempted and failed** — 0 insights, 0 failures, 380c of a 500c
-      bound consumed, then paused permanently. Blocked on section 8, which exists because of it;
-      retry after 8.13
+- [ ] 7.4 Enable insights on one workspace over a bounded backlog with a spend bound set, then
+      hand-check a sample against the pull requests — that scores are sensible, that no description
+      strays into review, and what the `diff_truncated` rate is — before enabling more (design
+      migration step 8). **Attempted and failed** — 0 insights, 0 failures, 380c of a 500c bound
+      consumed, then paused permanently. Blocked on section 8, which exists because of it; retry
+      after 8.13. **Provider amended from OpenLLM to Anthropic**: the deployment runs
+      `AI_PROVIDER=anthropic` on `claude-sonnet-5`, so this verifies the *batch* path — the harder of
+      the two, the one section 8 was written for, and the one that has never delivered a result.
+      OpenLLM remains the proposal's default target; verifying it is not part of this change
 
 ## 8. Spend accounting, in-flight tracking, and the request-driven trigger
 
@@ -276,6 +279,59 @@ forever is not a stuck job; it is one definition of "in flight" living in two pl
       from 9.3 is gone, request analysis on a handful of pull requests by hand, and check that a
       result actually lands before enabling more. **Not yet verified end to end**: every dispatch on
       record so far has delivered nothing, and 9.1–9.3 explain why that was *invisible*, not why it
-      happened
-- [ ] 9.10 Update `docs/architecture.md`: a claim has a TTL, and expiry is a read-model rule as much as
+      happened. **Dispatch now confirmed** (2026-08-11 09:20Z): `eligible:1 requested:1 dispatched:1
+      insighted:0 failed:0 dropped:0`, batch `msgbatch_01RMTrJgnvN3QsnSj286488r`, `pausedReason:null`
+      — so the spend gate, the 9.1–9.3 reclaim, and the claim write all work, and `insighted:0` is
+      correct at dispatch on a batch provider. What remains unobserved is **delivery**: whether
+      `workspace.collect_ai_run` retrieves the batch and writes a result. Three forced drain passes
+      (09:25, 09:26, 09:33Z) ran without a confirmed `run collected` log. **Not a code defect so far
+      but a cadence one**: the collect job re-enqueues at +5 min while `.github/workflows/drain.yml`
+      actually delivers every 45–85 min (observed), which `docs/deploy.md:574` already warns is
+      inadequate as a sole driver. Blocked on a 1-minute drain driver plus one human read of the
+      resulting row
+- [x] 9.10 Update `docs/architecture.md`: a claim has a TTL, and expiry is a read-model rule as much as
       an eligibility one
+
+## 10. The uncollected batch and the invisible request
+
+*Added after 9.9 was attempted against the Anthropic batch path on 2026-08-11. Dispatch works —
+`dispatched:1`, batch `msgbatch_01RMTrJgnvN3QsnSj286488r`, spend gate and claim both correct. Two
+things after it do not. Root cause of both is the section 9 shape repeated: a fact that exists in one
+place and not in the other that needs it.*
+
+- [x] 10.1 **A poll chain collapses into its own first poll.** `enqueueCollect` keyed the collect job
+      `feature:token` — constant for the life of the chain. A poll that finds the batch unfinished
+      enqueues its successor *while itself in state `running`*, and `ON CONFLICT (workspace_id,
+      dedupe_key) WHERE state IN ('pending','running') DO NOTHING` (`src/jobs/queue.ts:84`) then
+      collapses the successor into its own parent. The job finished cleanly and was marked
+      `succeeded`; the batch was never polled again. Confirmed in production: the collect job for
+      `msgbatch_01RMTrJgnvN3QsnSj286488r` ran once at 09:20:24 — one second after submission, when no
+      batch is ever ready — `attempts: 1`, `last_error: null`, `state: succeeded`. **This is the same
+      hazard `src/insights/service.ts:337` names and dodges for its own successor**, unguarded one
+      module over. It affects *both* features — the `classification:msgbatch_*` collect rows carry the
+      identical signature — so no batch this deployment ever submitted, for either feature, was
+      collected. It predates section 8: it is the real reason 7.4 saw "0 insights, 0 failures", and
+      why classification has looked unconfigured. Fixed by keying each poll (`feature:token:poll`),
+      carrying `poll` in the payload; the key still collapses two workers racing the same poll. Not a
+      cadence problem — the first two hypotheses (drain cadence, then a swallowed *initial* enqueue)
+      were both wrong, and only the jobs table distinguished them
+- [ ] 10.2 **A request is invisible until dispatch.** `requestInsightAction` enqueues a job and calls
+      `revalidatePath`, but writes nothing to `pr_insights` — the `pending` claim is written later by
+      `claimInsights` when `workspace.generate_insights` runs. So the re-render after a click finds no
+      insight row and correctly renders the `AI Analyze` control again. The member sees no
+      acknowledgement, and only a much later refresh shows *Pending*. Spec 8.11 says "the row reading
+      pending after activation"; activation does not produce pending, dispatch does. Decide where the
+      requested state lives — a claim written at request time, a read model that can see a queued job,
+      or an explicit *requested* state distinct from *pending* — rather than adding client-side
+      optimism over a row that is genuinely unchanged. Revises 8.11
+- [x] 10.3a Regression test for 10.1: a poll enqueued by a *running* poll extends the chain, and two
+      workers racing the same poll still collapse to one job. The parent comes from `startRun` rather
+      than a hard-coded key — a fixture that supplies the key cannot show a bug that *is* the key
+      matching. **Verified by reverting the fix**: fails on the old key, passes on the new one. The
+      existing test at `tests/ai/provider.test.ts` asserted only `collectRun`'s `{pending: true}`
+      return value and never that a successor job existed, which is exactly how this shipped —
+      reporting that more work is owed is not the same as scheduling it
+- [ ] 10.3b Test for 10.2: a request rendering as acknowledged before any job has run; a second
+      request while one is outstanding still collapsing
+- [ ] 10.4 Retry 9.9 once 10.1 and 10.2 land — the hand-check of a delivered insight is still what
+      7.4 and 9.9 have never reached

@@ -122,6 +122,8 @@ export interface ClassifyOutcome {
 export interface ClassifyDeps {
   provider: AiProvider;
   batchSize?: number;
+  /** Which poll of a deferred run this is; see `enqueueCollect`. Collect path only. */
+  poll?: number;
 }
 
 /**
@@ -304,6 +306,7 @@ export async function collectClassificationBatch(
     feature: 'classification',
     onResult: resultWriter(database, workspaceId, inputs, tally, meter),
     priority: CLASSIFICATION_JOB_PRIORITY,
+    poll: deps.poll,
   });
   await meter.flush();
 
