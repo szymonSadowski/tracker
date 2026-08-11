@@ -34,6 +34,7 @@ import {
   overrideComplexity,
   recordInsight,
   saveInsightSettings,
+  INSIGHT_RUN_TTL_MS,
 } from '../../src/insights/store';
 import { AccessDeniedError, type WorkspaceAccess } from '../../src/auth/access';
 import {
@@ -89,6 +90,7 @@ const LIST_ROW: PullRequestListItem = {
   complexityCorrected: false,
   insightFailureReason: null,
   insightStatus: null,
+  insightInFlight: false,
 };
 
 const db = databaseFixture();
@@ -245,6 +247,85 @@ describe('the pull request list row', () => {
     // A claim is not a result: no score is shown for it, and none is invented.
     expect(after!.complexityBand).toBeNull();
   });
+
+  /**
+   * The bug this exists to keep fixed. Eligibility expired an abandoned claim; the list did not,
+   * and read the stored status raw. So a row whose run had died still said *pending* — and pending
+   * renders no control — leaving the one row that most needed re-requesting the one row that could
+   * not be. It was not a stuck job. It was two definitions of "in flight", one of which expired.
+   */
+  it('stops reading as pending once the claim behind it has been abandoned', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedPr(workspaceId, repositoryId, author.id);
+    const scope = {
+      period: { start: BASE_TIME, end: at(24), label: 'a day' },
+      repositoryIds: [repositoryId],
+    };
+
+    const [input] = await listEligible(db(), workspaceId);
+    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+
+    // Still within the run TTL: the run may yet deliver, and nothing should be asked twice.
+    const [held] = await listPullRequests(workspaceScope(db(), workspaceId), scope, {});
+    expect(held!.insightStatus).toBe('pending');
+    expect(complexityDisplay(held!, { canRequest: true })).toMatchObject({
+      kind: 'pending',
+      canAnalyze: false,
+    });
+
+    await db().query('UPDATE pr_insights SET dispatched_at = $1', [
+      new Date(Date.now() - INSIGHT_RUN_TTL_MS - 60_000),
+    ]);
+
+    // Past it: the same rule eligibility applies, applied here. The row reports that nothing has
+    // been asked, and offers the control that asks.
+    const [expired] = await listPullRequests(workspaceScope(db(), workspaceId), scope, {});
+    expect(expired!.insightStatus).toBeNull();
+    expect(complexityDisplay(expired!, { canRequest: true })).toMatchObject({
+      kind: 'absent',
+      canAnalyze: true,
+    });
+
+    // The two agree, which is the whole point: what the list shows and what a request would find.
+    expect(await listEligible(db(), workspaceId)).toHaveLength(1);
+  });
+
+  it('does not rewrite a status that was actually delivered', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedPr(workspaceId, repositoryId, author.id);
+    const scope = {
+      period: { start: BASE_TIME, end: at(24), label: 'a day' },
+      repositoryIds: [repositoryId],
+    };
+
+    const [input] = await listEligible(db(), workspaceId);
+    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+    await db().query(
+      `UPDATE pr_insights SET status = 'failed', failure_reason = 'provider said no',
+              dispatched_at = $1`,
+      [new Date(Date.now() - INSIGHT_RUN_TTL_MS - 60_000)],
+    );
+
+    // Age expires a claim, not an answer. A failure that old is still a failure.
+    const [row] = await listPullRequests(workspaceScope(db(), workspaceId), scope, {});
+    expect(row!.insightStatus).toBe('failed');
+    expect(row!.insightFailureReason).toBe('provider said no');
+  });
+
+  /** An owner watching the in-flight count saw a queue that was not moving because it was not one. */
+  it('leaves an abandoned claim out of the count an owner reads as in flight', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedPr(workspaceId, repositoryId, author.id);
+
+    const [input] = await listEligible(db(), workspaceId);
+    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+    expect((await insightState(db(), workspaceId)).pending).toBe(1);
+
+    await db().query('UPDATE pr_insights SET dispatched_at = $1', [
+      new Date(Date.now() - INSIGHT_RUN_TTL_MS - 60_000),
+    ]);
+    expect((await insightState(db(), workspaceId)).pending).toBe(0);
+  });
 });
 
 /**
@@ -262,7 +343,7 @@ describe('the analyze control', () => {
     expect((await insightState(db(), workspaceId)).canRequest).toBe(false);
   });
 
-  it('appears only on rows with no insight and none in flight', () => {
+  it('appears wherever there is something to ask for and nothing in flight', () => {
     const row = (overrides: Partial<PullRequestListItem>) =>
       ({ ...LIST_ROW, ...overrides }) as PullRequestListItem;
 
@@ -274,14 +355,33 @@ describe('the analyze control', () => {
 
     // A run is already in flight for this row: asking again would pay twice.
     expect(
-      complexityDisplay(row({ insightStatus: 'pending' }), { canRequest: true }),
+      complexityDisplay(row({ insightStatus: 'pending', insightInFlight: true }), {
+        canRequest: true,
+      }),
     ).toMatchObject({ kind: 'pending', canAnalyze: false });
 
-    // It already carries an insight.
+    // It already carries an insight — which can now be asked for again. A first result that reads
+    // wrong used to be permanent for anyone who was not an owner with a score to type.
     expect(
       complexityDisplay(row({ complexityBand: 'high', complexityScore: 4 }), {
         canRequest: true,
       }),
+    ).toMatchObject({ kind: 'insight', canAnalyze: true, reanalyzing: false });
+
+    // Except while its own re-analysis is outstanding.
+    expect(
+      complexityDisplay(
+        row({ complexityBand: 'high', complexityScore: 4, insightInFlight: true }),
+        { canRequest: true },
+      ),
+    ).toMatchObject({ kind: 'insight', canAnalyze: false, reanalyzing: true });
+
+    // And never over a correction: that is a decision, not an estimate.
+    expect(
+      complexityDisplay(
+        row({ complexityBand: 'high', complexityScore: 5, complexityCorrected: true }),
+        { canRequest: true },
+      ),
     ).toMatchObject({ kind: 'insight', canAnalyze: false });
 
     // Insights are off, or no provider is configured: no control at all.
@@ -289,6 +389,11 @@ describe('the analyze control', () => {
       kind: 'absent',
       canAnalyze: false,
     });
+    expect(
+      complexityDisplay(row({ complexityBand: 'low', complexityScore: 1 }), {
+        canRequest: false,
+      }),
+    ).toMatchObject({ kind: 'insight', canAnalyze: false });
   });
 
   it('is a decision about stored values, and deciding it starts nothing (design D1)', async () => {

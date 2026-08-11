@@ -11,6 +11,7 @@
  *    per-person comparison the product offers is `contributorThroughputSeries` in `series.ts`:
  *    merged counts only, in name order (D10 as amended by `add-per-author-throughput`).
  */
+import { observedStatus, reclaimBefore, unclaimedClause } from '../db/claim-window';
 import type { WorkspaceScope } from '../db/scope';
 import type { SizeBucket } from './metrics';
 
@@ -295,8 +296,18 @@ export interface PullRequestListItem {
    * `pending` when a run has been dispatched and no result has landed yet. Null when nothing has
    * ever been asked for this pull request — which under a request-driven trigger is the ordinary
    * case, not a queue that is behind (design D12).
+   *
+   * A claim past the run TTL reads null rather than `pending`: it has been abandoned, and the next
+   * request naming this pull request will pick it up. See `observedStatus` for why this is not the
+   * stored value.
    */
   insightStatus: string | null;
+  /**
+   * A run is outstanding for this pull request. Independent of `insightStatus`: a row can hold an
+   * insight and have a re-analysis of it in flight at the same time, which is what keeps the
+   * existing answer on screen instead of blanking it while the new one is computed.
+   */
+  insightInFlight: boolean;
 }
 
 /**
@@ -318,6 +329,8 @@ export async function listPullRequests(
      * (spec: analytics-dashboard "A viewer filters by complexity").
      */
     complexity?: string;
+    /** Injectable so a test can age a claim past its TTL without waiting a day. */
+    now?: Date;
   } = {},
 ): Promise<PullRequestListItem[]> {
   const predicate = buildPredicate(filter, { merged: options.merged ?? true });
@@ -343,6 +356,8 @@ export async function listPullRequests(
                               AND i.status = 'insighted'
                               AND i.complexity_band = $${params.length})`;
   }
+  params.push(reclaimBefore(options.now));
+  const claimTtlParam = `$${params.length}`;
   params.push(options.limit ?? 200);
   const limitParam = `$${params.length}`;
 
@@ -371,6 +386,7 @@ export async function listPullRequests(
     complexity_corrected: boolean | null;
     insight_failure_reason: string | null;
     insight_status: string | null;
+    insight_in_flight: boolean | null;
   }>(
     `SELECT pr.id, pr.number, pr.title, pr.url, pr.state,
             r.full_name AS repository_full_name,
@@ -380,7 +396,9 @@ export async function listPullRequests(
             a.additions, a.deletions, a.files_changed, a.size_bucket,
             i.complexity_score, i.complexity_band, i.description, i.score_rationale,
             i.diff_truncated, i.human_corrected AS complexity_corrected,
-            i.failure_reason AS insight_failure_reason, i.status AS insight_status
+            i.failure_reason AS insight_failure_reason,
+            ${observedStatus('i', claimTtlParam)} AS insight_status,
+            NOT ${unclaimedClause('i', claimTtlParam)} AS insight_in_flight
        FROM pr_analysis a
        JOIN pull_requests pr ON pr.id = a.pull_request_id
        JOIN repositories r ON r.id = a.repository_id
@@ -418,6 +436,7 @@ export async function listPullRequests(
     complexityCorrected: row.complexity_corrected ?? false,
     insightFailureReason: row.insight_failure_reason,
     insightStatus: row.insight_status,
+    insightInFlight: row.insight_in_flight ?? false,
   }));
 }
 

@@ -28,7 +28,10 @@ wrong order — the provider seam comes first.
   setting permits insights rather than starting them. Any member who can read the repository may
   trigger analysis of a pull request in it, bounded by the workspace spend bound, made idempotent by
   the in-flight claim, and rate limited per member. This keeps spend proportional to attention instead
-  of to backlog size.
+  of to backlog size. **Analysis can be asked for again** on a pull request that already carries an
+  insight — a bad or stale result is recoverable without an owner editing a score by hand — under the
+  same bound, collapse, and rate limit, and the existing insight stays visible until a new result
+  replaces it. A human-corrected score is never re-analyzed.
 - **Per-pull-request insights.** A new AI pass produces, for each pull request, a complexity score
   (1–5), a complexity band (low / medium / high), a one-sentence description of what the change does,
   and a short rationale for the score. It is a glance, not a review: it never comments on

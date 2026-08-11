@@ -215,3 +215,67 @@ of work (design D12).*
 - [x] 8.15 Update `docs/architecture.md` and `docs/deploy.md`: insights are requested rather than
       swept, what the spend bound now means, and that members can trigger spend within the bounds
       tabulated under design D10 as amended
+
+## 9. The stale claim, the cramped cell, and asking again
+
+*Added after 8 shipped and the list was looked at. Root cause of the first three: 8.6 gave a claim a
+TTL and taught **eligibility** to expire it, but the **read model** never learned the same rule. So a
+claim the failed 7.4 run abandoned still reads `Pending` on the pull request list, and `pending`
+renders no `AI Analyze` control — the row is eligible in the data and unreachable in the UI. Pending
+forever is not a stuck job; it is one definition of "in flight" living in two places.*
+
+- [x] 9.1 Apply the claim TTL in the list read model: `listPullRequests` in
+      `src/analysis/aggregate.ts` selects `i.status AS insight_status` raw, while `listEligible` and
+      `isClaimed` both expire a claim older than `RUN_TTL_MS`. Reuse `unclaimedClause`/`reclaimBefore`
+      rather than writing the comparison a third time, so an expired claim reads *absent* and carries
+      the control that restarts it (spec: "A dispatched run never delivers a result" as amended).
+      **Done via a new `src/db/claim-window.ts`**: `src/analysis` must not import `src/ai/*` (the
+      credential boundary from 1.11, which caught the first attempt), and *when a claim goes stale* is
+      not provider knowledge — it is how the table stores an unresolved run. `src/ai/claims.ts`
+      re-exports it, so nothing above changed
+- [x] 9.2 Same rule for the counts an owner reads: `insightState` in `src/insights/store.ts` counted
+      `status = 'pending'` raw, so an abandoned claim inflated the in-flight number on the settings
+      surface. `complexitySeries` checked and needs no change — it counts only `insighted` and lets
+      everything else fall into `withoutInsight`, so an expired claim was already reported honestly
+- [x] 9.3 Clear the residue the failed 7.4 run left: the rows still claimed by a run that ended before
+      section 8 existed. Reclaim-on-read from 9.1 covers them without a migration — confirmed by test
+      rather than assumed, so no migration was written. That those particular rows are gone is
+      observable only against the deployment, and is part of 9.9
+- [x] 9.4 Fix the complexity cell (revises 6.3, 8.11): when a row was *absent* and analyzable it
+      rendered a `<details>`/`Not available` summary **and** the button side by side, wrapping into two
+      cramped lines. Absent-and-analyzable is now the button alone — the control *is* the state, and
+      says it more directly than the words next to it. The disclosure survives only where it carries
+      something: a failure reason to expand, or no control to offer
+- [x] 9.5 Give the complexity column the width its contents need so the control does not wrap, and
+      check the three states line up on one row at the list's normal widths
+- [x] 9.6 Let an insight be asked for again: drop the "no insight yet" precondition from the control,
+      keep the spend gate, in-flight collapse, and per-member rate limit unchanged, and keep
+      human-corrected rows out of it (spec: "An insight can be asked for again"). The staleness test
+      now applies only to a pass that selects work for *itself*: naming a pull request is the decision
+      that it is worth analyzing, and answering "unchanged, so no" refused the likeliest reason to
+      click — a result that came back wrong on content that is perfectly current. Requirement
+      "Insights are versioned and content-addressed" amended to say so
+- [x] 9.7 Make a repeat request non-destructive: the existing insight stays visible while the new run
+      is outstanding, and a failed or undelivered re-run leaves the old value rather than degrading
+      the row to absence. **The fix is that a claim is now `dispatched_at`, not `status = 'pending'`**
+      — those were the same fact only while a claim could land on nothing but an empty row, and
+      writing one had to blank the score to say "pending". Migration `0021_reanalysis.sql` re-points
+      the partial index at the predicate `unclaimedClause` actually asks about; `releaseRun` gives up
+      the claim on a delivered row instead of deleting it; `recordInsight` keeps a previous success
+      when a replacement fails, recording the failure reason alongside it
+- [x] 9.8 Tests. For 9.1–9.3: an expired claim reading absent and analyzable on the list and absent
+      from the owner's in-flight count; a claim within its TTL still reading pending; a *delivered*
+      status never rewritten by age. For 9.6–9.7: a re-request dispatching on a current insight,
+      collapsing while one is outstanding, and refused for a corrected row; the previous insight
+      surviving both a failed replacement and one that never delivers; the replacement landing when
+      it succeeds. **Left open deliberately**: the absent-and-analyzable cell rendering one control
+      and no `Not available` summary needs `ComplexityCell` extracted from the page before anything
+      can render it — the surface tests reach `complexityDisplay` and stop there, so the JSX itself
+      is currently covered only by reading it
+- [ ] 9.9 Retry 7.4 — this is what 7.4 was blocked on. Reset the spend period, confirm the residue
+      from 9.3 is gone, request analysis on a handful of pull requests by hand, and check that a
+      result actually lands before enabling more. **Not yet verified end to end**: every dispatch on
+      record so far has delivered nothing, and 9.1–9.3 explain why that was *invisible*, not why it
+      happened
+- [ ] 9.10 Update `docs/architecture.md`: a claim has a TTL, and expiry is a read-model rule as much as
+      an eligibility one

@@ -132,13 +132,20 @@ may transmit SHALL NOT widen what classification transmits.
 
 The system SHALL record which prompt and model revision produced each insight, and SHALL NOT
 regenerate an insight for a pull request whose insight inputs are unchanged and whose revision is
-current.
+current, unless a member has asked for that pull request specifically. Content addressing decides
+what unprompted work is worth doing; it SHALL NOT overrule a member who named a pull request.
 
 #### Scenario: A pull request is unchanged since its insight
 
-- **WHEN** insight generation runs again over a pull request whose title, description, commits, and
-  changed paths are unchanged at the current revision
+- **WHEN** insight generation selects work for itself and reaches a pull request whose title,
+  description, commits, and changed paths are unchanged at the current revision
 - **THEN** no provider call is made, no diff is retrieved, and the existing insight is retained
+
+#### Scenario: A member asks about an unchanged pull request
+
+- **WHEN** a member requests analysis of a pull request whose inputs are unchanged at the current
+  revision
+- **THEN** it is analyzed, because naming it is the decision that it is worth analyzing
 
 #### Scenario: A pull request's code changes
 
@@ -278,6 +285,8 @@ reflect work the provider delivered, not work dispatched to it.
 
 - **WHEN** dispatched analysis returns no result within the run time limit
 - **THEN** the affected pull requests become eligible to be requested again
+- **AND** every surface reports them as awaiting a request rather than as pending, and offers the
+  control that requests one
 - **AND** no spend is recorded for the run that delivered nothing
 
 #### Scenario: Recorded spend is compared against what the provider reports
@@ -343,3 +352,32 @@ insight as human-corrected, and SHALL NOT overwrite a correction on a later auto
 
 - **WHEN** a workspace member who is not an owner attempts to override a complexity score
 - **THEN** the request is rejected
+
+### Requirement: An insight can be asked for again
+
+The system SHALL let a member who can read a pull request request analysis of it again when it
+already carries an insight, under the same spend bound, in-flight collapse, and per-member rate
+limit as a first request. A repeat request SHALL replace the stored insight only when a result is
+delivered, and SHALL NOT discard the existing one while the new run is outstanding. The system SHALL
+NOT re-analyze a human-corrected pull request on request.
+
+#### Scenario: A member asks for an insight again
+
+- **WHEN** a member requests analysis of a pull request that already carries an insight
+- **THEN** a run is dispatched for it and the request returns without waiting on the model
+- **AND** the existing insight stays visible until the new result is stored
+
+#### Scenario: A repeat request delivers a result
+
+- **WHEN** a re-requested analysis returns a valid result
+- **THEN** it replaces the stored insight, its band, description, and rationale
+
+#### Scenario: A repeat request fails
+
+- **WHEN** a re-requested analysis fails or never delivers
+- **THEN** the pull request keeps the insight it already had rather than degrading to absence
+
+#### Scenario: A human-corrected pull request is asked about again
+
+- **WHEN** a member requests analysis of a pull request whose score an owner has corrected
+- **THEN** no run is dispatched and the corrected score is preserved

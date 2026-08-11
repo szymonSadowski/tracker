@@ -11,6 +11,7 @@ import { providerState, type ProviderState } from '../ai/config';
 import {
   claimForRun,
   isClaimed as claimHeld,
+  observedStatus,
   reclaimBefore,
   unclaimedClause,
   RUN_TTL_MS,
@@ -205,6 +206,20 @@ export async function listEligible(
     ],
   );
 
+  /**
+   * Naming pull requests *is* the reason to analyze them (spec: "An insight can be asked for
+   * again").
+   *
+   * The staleness test — changed content, or a bumped revision — is how a pass with no instructions
+   * decides what is worth spending on. A member who clicked a particular row has already decided,
+   * and answering "it is unchanged, so no" refuses the one case they are most likely to want: an
+   * insight that came back wrong on content that is perfectly current.
+   *
+   * What still applies is everything that protects them from themselves or from cost: a correction
+   * is never overwritten, a claim in flight is never doubled, and the spend gate is upstream of
+   * this. What is dropped is only the guess about whether they meant it.
+   */
+  const asked = requested !== null;
   const version = insightVersion();
   return rows
     .map((row) => ({
@@ -229,7 +244,10 @@ export async function listEligible(
     }))
     .filter(
       ({ input, storedHash, storedVersion, reclaimed }) =>
-        reclaimed || storedVersion !== version || storedHash !== insightContentHash(input),
+        asked ||
+        reclaimed ||
+        storedVersion !== version ||
+        storedHash !== insightContentHash(input),
     )
     .map(({ input }) => input);
 }
@@ -276,6 +294,21 @@ export type InsightResult =
   | { status: 'failed'; reason: string };
 
 /**
+ * The columns a delivered success owns, kept when a *failure* lands on a row that already holds
+ * one (spec: "A repeat request fails").
+ *
+ * Asking for a second opinion must not cost the first. A re-analysis that comes back malformed, or
+ * whose diff could not be read, leaves the pull request exactly as it was — the alternative is that
+ * clicking a button trades a good insight for an empty cell, which no one would click twice.
+ *
+ * A first analysis that fails has nothing to keep and records the failure as normal.
+ */
+function keptOnFailure(column: string): string {
+  return `${column} = CASE WHEN EXCLUDED.status = 'failed' AND pr_insights.status = 'insighted'
+                           THEN pr_insights.${column} ELSE EXCLUDED.${column} END`;
+}
+
+/**
  * Write one result. The band is derived here, never taken from the model (design D6), and a
  * correction is never overwritten by an automatic run. Writing a result resolves the claim the
  * dispatch made, so the pull request is neither pending nor selected again.
@@ -292,15 +325,20 @@ export async function recordInsight(
         score_rationale, failure_reason, diff_truncated, content_hash, insight_version)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
      ON CONFLICT (workspace_id, pull_request_id) DO UPDATE
-       SET status = EXCLUDED.status,
-           complexity_score = EXCLUDED.complexity_score,
-           complexity_band = EXCLUDED.complexity_band,
-           description = EXCLUDED.description,
-           score_rationale = EXCLUDED.score_rationale,
+       SET ${keptOnFailure('status')},
+           ${keptOnFailure('complexity_score')},
+           ${keptOnFailure('complexity_band')},
+           ${keptOnFailure('description')},
+           ${keptOnFailure('score_rationale')},
+           ${keptOnFailure('diff_truncated')},
+           -- The reason is recorded either way: a preserved insight still says what the attempt
+           -- to replace it ran into, rather than failing silently.
            failure_reason = EXCLUDED.failure_reason,
-           diff_truncated = EXCLUDED.diff_truncated,
-           content_hash = EXCLUDED.content_hash,
-           insight_version = EXCLUDED.insight_version,
+           -- The hash and revision describe the value the row is holding, so a preserved insight
+           -- keeps the ones it was built from. Stamping the failed attempt's content here would
+           -- claim the old insight describes the new content, which is what it does not do.
+           ${keptOnFailure('content_hash')},
+           ${keptOnFailure('insight_version')},
            run_id = NULL,
            dispatched_at = NULL,
            updated_at = now()
@@ -340,14 +378,22 @@ export async function recordInsightForClaim(
   result: InsightResult,
 ): Promise<boolean> {
   const { rows } = await db.query<{ pull_request_id: string }>(
+    // Same rule as `recordInsight`: a failure that lands on a row already holding an insight leaves
+    // it there. On this path the row is the only record of what was dispatched, so the alternative
+    // would be a batch of failures wiping every insight it was asked to refresh.
     `UPDATE pr_insights
-        SET status = $3,
-            complexity_score = $4,
-            complexity_band = $5,
-            description = $6,
-            score_rationale = $7,
+        SET status = CASE WHEN $3 = 'failed' AND status = 'insighted' THEN status ELSE $3 END,
+            complexity_score = CASE WHEN $3 = 'failed' AND status = 'insighted'
+                                    THEN complexity_score ELSE $4 END,
+            complexity_band = CASE WHEN $3 = 'failed' AND status = 'insighted'
+                                   THEN complexity_band ELSE $5 END,
+            description = CASE WHEN $3 = 'failed' AND status = 'insighted'
+                               THEN description ELSE $6 END,
+            score_rationale = CASE WHEN $3 = 'failed' AND status = 'insighted'
+                                   THEN score_rationale ELSE $7 END,
+            diff_truncated = CASE WHEN $3 = 'failed' AND status = 'insighted'
+                                  THEN diff_truncated ELSE $9 END,
             failure_reason = $8,
-            diff_truncated = $9,
             run_id = NULL,
             dispatched_at = NULL,
             updated_at = now()
@@ -442,13 +488,17 @@ export async function insightState(db: Queryable, workspaceId: string): Promise<
     // *Pending* counts runs actually in flight. It used to be every pull request without an
     // insight, which was defensible under an automatic sweep and is simply false under a
     // request-driven trigger: nothing is coming for a pull request nobody asked about (design D12).
+    //
+    // And "in flight" means a claim still within its TTL. Counting the stored status raw reported
+    // abandoned claims as work in progress, so an owner watching this number saw a queue that was
+    // not moving because it was not a queue.
     `SELECT count(*) FILTER (WHERE i.status = 'insighted')::int AS insighted,
             count(*) FILTER (WHERE i.status = 'failed')::int AS failed,
             count(*) FILTER (WHERE i.human_corrected)::int AS corrected,
             count(*) FILTER (WHERE i.diff_truncated)::int AS truncated,
-            count(*) FILTER (WHERE i.status = 'pending')::int AS pending
+            count(*) FILTER (WHERE ${observedStatus('i', '$2')} = 'pending')::int AS pending
        FROM pr_insights i WHERE i.workspace_id = $1`,
-    [workspaceId],
+    [workspaceId, reclaimBefore()],
   );
   const row = rows[0]!;
   const provider = providerState('insights');

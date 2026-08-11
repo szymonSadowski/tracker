@@ -52,11 +52,15 @@ function ComplexityCell({
   // in a ternary here. Rendering reads the answer; it does not make it.
   const display = complexityDisplay(pullRequest, { canRequest });
 
-  // Clicking this enqueues a job and returns — it never waits on a model (design D1, D12).
+  // Clicking this enqueues a job and returns — it never waits on a model (design D1, D12). On a row
+  // that already has an insight it asks for a second look, and the existing one stays on screen
+  // until the new result replaces it, so the label says which of the two it is.
   const analyze = display.canAnalyze ? (
     <form className="analyze" action={requestInsightAction.bind(null, workspaceId)}>
       <input type="hidden" name="pullRequestId" value={pullRequest.id} />
-      <button type="submit">AI Analyze</button>
+      <button type="submit">
+        {display.kind === 'insight' ? 'Re-analyze' : 'AI Analyze'}
+      </button>
     </form>
   ) : null;
   const override = isOwner ? (
@@ -86,20 +90,40 @@ function ComplexityCell({
   if (display.kind === 'pending') return <span className="muted">Pending</span>;
 
   if (display.kind === 'absent') {
+    /**
+     * Nobody has asked. The control *is* the state — an `AI Analyze` button says "no insight, and
+     * you can have one" more directly than the words "Not available" sitting next to it, and the
+     * two together wrapped the cell onto two cramped lines for no added meaning.
+     *
+     * The expandable disclosure survives only where it carries something: a reason the last attempt
+     * failed, or an owner's manual override. With nothing to expand and no control to offer, the
+     * cell is the plain unavailable text.
+     */
+    const detail = display.failureReason ? (
+      <details className="complexity">
+        <summary>{UNAVAILABLE}</summary>
+        <div className="complexity-detail">
+          <p className="muted">No insight is available for this pull request: {display.failureReason}</p>
+          {override}
+        </div>
+      </details>
+    ) : null;
+
+    if (analyze) {
+      return (
+        <div className="complexity-absent">
+          {analyze}
+          {detail}
+        </div>
+      );
+    }
     return (
-      <div className="complexity-absent">
-        <details className="complexity">
-          <summary>{UNAVAILABLE}</summary>
-          <div className="complexity-detail">
-            <p className="muted">
-              No insight is available for this pull request
-              {display.failureReason ? `: ${display.failureReason}` : '.'}
-            </p>
-            {override}
-          </div>
-        </details>
-        {analyze}
-      </div>
+      detail ?? (
+        <div className="complexity-absent">
+          <span className="muted">{UNAVAILABLE}</span>
+          {override}
+        </div>
+      )
     );
   }
 
@@ -122,7 +146,13 @@ function ComplexityCell({
             excluded paths.
           </p>
         ) : null}
+        {/* Said here rather than in the summary: what the row shows is still the current answer,
+            and the fact that a newer one is being computed is detail, not a change of state. */}
+        {display.reanalyzing ? (
+          <p className="muted">Being analyzed again. This is the previous result until it lands.</p>
+        ) : null}
         <p className="muted">A generated summary of the change, not review feedback.</p>
+        {analyze}
         {override}
       </div>
     </details>
@@ -380,7 +410,7 @@ export default async function PullRequestsPage({
               <th>Cycle time</th>
               <th>To first review</th>
               <th>Size</th>
-              <th>Complexity</th>
+              <th className="complexity-column">Complexity</th>
             </tr>
           </thead>
           <tbody>
@@ -420,7 +450,11 @@ export default async function PullRequestsPage({
                     </span>
                   ) : null}
                 </td>
-                <td className={pullRequest.complexityBand === null ? 'absent' : undefined}>
+                <td
+                  className={`complexity-column${
+                    pullRequest.complexityBand === null ? ' absent' : ''
+                  }`}
+                >
                   <ComplexityCell
                     pullRequest={pullRequest}
                     canRequest={insights.canRequest}
