@@ -11,8 +11,11 @@ export const JOB_TYPES = [
   'pull_request.analyze',
   'workspace.recompute_analysis',
   'workspace.classify_pull_requests',
-  'workspace.collect_classifications',
   'workspace.generate_insights',
+  'workspace.collect_ai_run',
+  // Retired in favour of `workspace.collect_ai_run`, and kept only so rows already queued when
+  // that landed still find a handler. Nothing enqueues them.
+  'workspace.collect_classifications',
   'workspace.collect_insights',
   'installation.reconcile_repositories',
 ] as const;
@@ -43,7 +46,13 @@ export interface JobPayloads {
   };
   /** Enqueue a classification batch for the workspace's eligible pull requests. */
   'workspace.classify_pull_requests': Record<string, never>;
-  /** Ingest a finished classification batch; re-enqueues itself while the batch is running. */
+  /**
+   * Deliver a run the provider accepted but had not answered — one job type for both features,
+   * because whether a provider defers is a property of the provider and not of the feature.
+   * `token` is the provider's own name for the run and is opaque here.
+   */
+  'workspace.collect_ai_run': { feature: 'insights' | 'classification'; token: string };
+  /** Retired; see the note in JOB_TYPES. Payload kept so a queued row still parses. */
   'workspace.collect_classifications': { batchId: string };
   /**
    * Generate insights for one chunk of the pull requests someone asked about, re-enqueueing while
@@ -56,7 +65,7 @@ export interface JobPayloads {
    * measured against the queue itself rather than against a table invented for it.
    */
   'workspace.generate_insights': { pullRequestIds?: string[]; requestedBy?: string };
-  /** Ingest a finished insight batch; only reached on a provider that batches. */
+  /** Retired; see the note in JOB_TYPES. Payload kept so a queued row still parses. */
   'workspace.collect_insights': { batchId: string };
   'installation.reconcile_repositories': { installationId: string };
 }

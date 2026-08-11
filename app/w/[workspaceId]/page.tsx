@@ -28,9 +28,8 @@ import {
   formatDuration,
   formatNumber,
   PERIOD_OPTIONS,
-  parseGranularity,
-  parsePeriodDays,
 } from '@/ui/format';
+import { chartView } from '@/ui/view-state';
 import { GranularitySelector } from '@/ui/charts';
 import {
   ChurnChart,
@@ -52,7 +51,8 @@ import {
   workMixSeries,
   complexitySeries,
 } from '@/analysis/series';
-import { assignTiers, loadBenchmarkThresholds } from '@/analysis/benchmarks';
+import { loadBenchmarkThresholds } from '@/analysis/benchmarks';
+import { teamComparison, thresholdFor, tierFor } from '@/surfaces/comparison';
 import { loadMetricSettings } from '@/analysis/settings';
 import { loadClassificationSettings } from '@/classification/store';
 import { insightState } from '@/insights/store';
@@ -90,7 +90,9 @@ export default async function TeamViewPage({
     syncStatus(db(), workspaceId),
     listTeams(scope),
   ]);
-  const days = parsePeriodDays(query.period);
+  // One reading of the URL, and the source of every link below (see `ui/view-state`).
+  const view = chartView(`/w/${workspaceId}`, query);
+  const days = view.days;
   const period = periodOfDays(days);
   const isOwner = access.role === 'owner';
   const appSlug = loadConfig().github.appSlug;
@@ -168,15 +170,17 @@ export default async function TeamViewPage({
     );
   }
 
-  const selectedTeam = teams.find((team) => team.id === query.team) ?? teams[0]!;
+  // A team is always selected, so the view carries one whether or not the URL named it.
+  const selectedTeam = teams.find((team) => team.id === view.team) ?? teams[0]!;
+  const teamView = view.with({ team: selectedTeam.id });
   const filter: MetricScope = {
     period,
     repositoryIds: access.visibleRepositoryIds,
     teamId: selectedTeam.id,
   };
-  const drillThrough = `/w/${workspaceId}/pulls?period=${days}&team=${selectedTeam.id}`;
-  const granularity = parseGranularity(query.granularity, days);
-  const churnAbsolute = query.churn === 'lines';
+  const drillThrough = teamView.drillThrough(`/w/${workspaceId}/pulls`);
+  const granularity = teamView.granularity;
+  const churnAbsolute = teamView.churnAbsolute;
 
   // Everything below reads the same rollup layer the tiles above read, so a chart and a tile can
   // never disagree about the same metric (design.md D3). The reads themselves are independent, so
@@ -258,52 +262,33 @@ export default async function TeamViewPage({
     { refactor: 0, all: 0 },
   );
 
-  const period75 = {
-    cycle_time: metrics.cycleTime.p75,
-    pr_throughput:
-      buckets.length > 0 ? (buckets.at(-1)?.throughputPerContributorDay ?? null) : null,
-    refactor_rate: churnLines.all > 0 ? churnLines.refactor / churnLines.all : null,
-  };
-  const benchmarks = assignTiers(period75, thresholds);
-  const needsFocusBound = (metric: string): number | null =>
-    thresholds.find((threshold) => threshold.metric === metric && threshold.tier === 'needs_focus')
-      ?.lowerBound ?? null;
-  const reworkThreshold = needsFocusBound('rework_rate');
-  const refactorThreshold = needsFocusBound('refactor_rate');
+  /**
+   * This is a team surface, so it may state an industry norm (design.md D7). The personal view
+   * builds a `personalComparison` instead, which has nowhere to put one.
+   */
+  const comparison = teamComparison(
+    {
+      cycle_time: metrics.cycleTime.p75,
+      pr_throughput:
+        buckets.length > 0 ? (buckets.at(-1)?.throughputPerContributorDay ?? null) : null,
+      refactor_rate: churnLines.all > 0 ? churnLines.refactor / churnLines.all : null,
+    },
+    thresholds,
+  );
+  const reworkThreshold = thresholdFor(comparison, 'rework_rate');
+  const refactorThreshold = thresholdFor(comparison, 'refactor_rate');
 
-  const chartQuery = `period=${days}&team=${selectedTeam.id}`;
-
-  // Which authors the per-author chart draws. Ids that no longer appear in the period are dropped
-  // rather than held in the URL, so a link shared across a period change degrades to a valid view
-  // instead of an empty one. With no parameter at all the chart opens on the first few authors in
-  // name order — a default that is arbitrary on purpose, since any other rule would be a ranking.
-  const knownAuthors = new Set(authorThroughput.contributors.map((entry) => entry.contributorId));
-  const requestedAuthors = (query.authors ?? '')
-    .split(',')
-    .map((id) => id.trim())
-    .filter((id) => knownAuthors.has(id));
-  const selectedAuthors = (
-    query.authors === undefined
-      ? authorThroughput.contributors.map((entry) => entry.contributorId)
-      : requestedAuthors
-  ).slice(0, MAX_SELECTED_AUTHORS);
-
-  const authorsHref = (contributorId: string): string => {
-    const next = selectedAuthors.includes(contributorId)
-      ? selectedAuthors.filter((id) => id !== contributorId)
-      : [...selectedAuthors, contributorId];
-    const base = `/w/${workspaceId}?${chartQuery}&granularity=${granularity}&churn=${
-      churnAbsolute ? 'lines' : 'shares'
-    }`;
-    // An empty selection still needs to be expressible, or deselecting the last author would fall
-    // back to the default and redraw the line the viewer just removed.
-    return `${base}&authors=${next.join(',')}`;
-  };
-
-  // Every other control carries the whole state, so changing one does not silently reset another:
-  // switching granularity used to drop the author selection and the churn unit.
-  const authorsQuery = query.authors === undefined ? '' : `&authors=${selectedAuthors.join(',')}`;
-  const churnQuery = `&churn=${churnAbsolute ? 'lines' : 'shares'}`;
+  /**
+   * Which authors the per-author chart draws. With no parameter at all the chart opens on the
+   * first few authors in name order — a default that is arbitrary on purpose, since any other rule
+   * would be a ranking (design.md D10).
+   */
+  const nameOrder = authorThroughput.contributors.map((entry) => entry.contributorId);
+  const chartState = teamView.withKnownAuthors(nameOrder, MAX_SELECTED_AUTHORS);
+  const selectedAuthors = (chartState.authors ?? nameOrder).slice(0, MAX_SELECTED_AUTHORS);
+  // Every control's link comes from the same state, so changing one cannot silently reset another.
+  const authorsHref = (contributorId: string): string =>
+    chartState.toggleAuthor(contributorId, selectedAuthors).href();
 
   return (
     <main>
@@ -320,7 +305,7 @@ export default async function TeamViewPage({
             <Link
               key={team.id}
               className={team.id === selectedTeam.id ? 'chip chip-active' : 'chip'}
-              href={`/w/${workspaceId}?period=${days}&team=${team.id}`}
+              href={chartState.href({ team: team.id })}
             >
               {team.name}
             </Link>
@@ -331,8 +316,7 @@ export default async function TeamViewPage({
       <PeriodSelector
         days={days}
         options={PERIOD_OPTIONS}
-        basePath={`/w/${workspaceId}`}
-        extraQuery={`&team=${selectedTeam.id}`}
+        hrefFor={(option) => chartState.href({ days: option })}
       />
 
       <DataCompleteness {...status} isOwner={isOwner} />
@@ -383,15 +367,14 @@ export default async function TeamViewPage({
         aside={
           <GranularitySelector
             granularity={granularity}
-            basePath={`/w/${workspaceId}`}
-            query={`${chartQuery}${churnQuery}${authorsQuery}`}
+            hrefFor={(option) => chartState.href({ granularity: option })}
           />
         }
       >
         <ThroughputChart
           buckets={buckets}
           drillThrough={drillThrough}
-          benchmark={benchmarks.pr_throughput}
+          benchmark={tierFor(comparison, 'pr_throughput')}
         />
         <ContributorThroughputChart
           data={authorThroughput}
@@ -410,19 +393,17 @@ export default async function TeamViewPage({
         <CycleTimePhaseChart
           buckets={buckets}
           drillThrough={drillThrough}
-          benchmark={benchmarks.cycle_time}
+          benchmark={tierFor(comparison, 'cycle_time')}
         />
         <ChurnChart
           buckets={churnBuckets}
           drillThrough={drillThrough}
           absolute={churnAbsolute}
-          toggleHref={`/w/${workspaceId}?${chartQuery}&granularity=${granularity}&churn=${
-            churnAbsolute ? 'shares' : 'lines'
-          }${authorsQuery}`}
+          toggleHref={chartState.href({ churn: churnAbsolute ? 'shares' : 'lines' })}
           coveredFrom={churnCoverage.start}
           reworkThreshold={reworkThreshold}
           refactorThreshold={refactorThreshold}
-          refactorBenchmark={benchmarks.refactor_rate}
+          refactorBenchmark={tierFor(comparison, 'refactor_rate')}
           reworkRecencyDays={settings.reworkRecencyDays}
         />
         <CommitActivityChart

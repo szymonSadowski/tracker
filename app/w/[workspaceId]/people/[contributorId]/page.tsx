@@ -16,8 +16,8 @@ import {
   formatDate,
   formatDuration,
   PERIOD_OPTIONS,
-  parsePeriodDays,
 } from '@/ui/format';
+import { chartView } from '@/ui/view-state';
 
 /**
  * Per-contributor detail. Restricted to workspace owners and to the contributor themselves
@@ -49,7 +49,8 @@ export default async function ContributorPage({
   const contributor = rows[0];
   if (!contributor) notFound();
 
-  const days = parsePeriodDays(periodParam);
+  const view = chartView(`/w/${workspaceId}/people/${contributorId}`, { period: periodParam });
+  const days = view.days;
   const filter: MetricScope = {
     period: periodOfDays(days),
     repositoryIds: access.visibleRepositoryIds,
@@ -67,7 +68,7 @@ export default async function ContributorPage({
       <PeriodSelector
         days={days}
         options={PERIOD_OPTIONS}
-        basePath={`/w/${workspaceId}/people/${contributorId}`}
+        hrefFor={(option) => view.href({ days: option })}
       />
       <CoverageNotice
         periodStart={filter.period.start}

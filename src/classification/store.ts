@@ -8,7 +8,7 @@
  */
 import type { Queryable } from '../db/driver';
 import { providerState, type ProviderState } from '../ai/config';
-import { periodElapsed } from '../ai/spend';
+import { reclaimBefore, unclaimedClause } from '../ai/claims';
 import {
   contentHash,
   classificationVersion,
@@ -97,49 +97,11 @@ export async function saveClassificationSettings(
   return merged;
 }
 
-/**
- * Start a new spend period when the last one has elapsed (design D11).
- *
- * `spend_period_start` was written and read but never compared to now, so the bound was a lifetime
- * bound: a workspace that reached it stayed paused with no path back. The same defect insights
- * carried, fixed the same way and by the same shared rule.
+/*
+ * The spend period, the charge, and the admission gate live in `../ai/ledger`, against both
+ * features' settings tables. They were implemented here and in `insights/store` identically,
+ * differing only in the table name.
  */
-export async function rollSpendPeriod(
-  db: Queryable,
-  workspaceId: string,
-  now: Date = new Date(),
-): Promise<ClassificationSettings> {
-  const settings = await loadClassificationSettings(db, workspaceId);
-  if (!periodElapsed(settings.spendPeriodStart, now)) return settings;
-  return saveClassificationSettings(db, workspaceId, {
-    spendConsumedCents: 0,
-    spendPeriodStart: now,
-    pausedReason: null,
-  });
-}
-
-/**
- * Charge the ledger for work the provider delivered (design D11).
- *
- * Classification carried the worse variant of the dispatch-time charge: it billed the full
- * eligible-count estimate, so a pull request dropped while the chunk was being assembled was paid
- * for anyway. An increment per delivered result cannot do that.
- */
-export async function chargeClassificationSpend(
-  db: Queryable,
-  workspaceId: string,
-  cents: number,
-): Promise<void> {
-  if (cents <= 0) return;
-  await db.query(
-    `INSERT INTO workspace_classification_settings (workspace_id, spend_consumed_cents)
-     VALUES ($1, $2)
-     ON CONFLICT (workspace_id) DO UPDATE
-       SET spend_consumed_cents = workspace_classification_settings.spend_consumed_cents + $2,
-           updated_at = now()`,
-    [workspaceId, Math.round(cents)],
-  );
-}
 
 /**
  * Pull requests eligible for classification: those whose classification inputs changed, or whose
@@ -151,8 +113,24 @@ export async function chargeClassificationSpend(
 export async function listEligible(
   db: Queryable,
   workspaceId: string,
-  options: { limit?: number; repositoryId?: string } = {},
+  options: {
+    limit?: number;
+    repositoryId?: string;
+    pullRequestIds?: readonly string[];
+    /**
+     * Also return pull requests claimed by this run, as its own inputs.
+     *
+     * A collecting pass needs the inputs its dispatch was built from, and those are precisely the
+     * ones a claim is hiding. Naming the run is what keeps that narrow: another run's live claim
+     * stays invisible.
+     */
+    includeClaimedBy?: string;
+    now?: Date;
+  } = {},
 ): Promise<ClassificationInput[]> {
+  const requested = options.pullRequestIds ? [...options.pullRequestIds] : null;
+  if (requested !== null && requested.length === 0) return [];
+
   const { rows } = await db.query<{
     id: string;
     title: string;
@@ -164,6 +142,8 @@ export async function listEligible(
     changed_paths: string[] | null;
     stored_hash: string | null;
     stored_version: string | null;
+    stored_status: string | null;
+    dispatched_at: Date | null;
   }>(
     `SELECT pr.id, pr.title, pr.body, pr.additions, pr.deletions, pr.changed_files,
             ARRAY(SELECT c.message_headline FROM pr_commits c
@@ -171,16 +151,26 @@ export async function listEligible(
                    ORDER BY c.committed_at) AS commit_messages,
             ARRAY(SELECT f.path FROM pr_files f
                    WHERE f.pull_request_id = pr.id ORDER BY f.path) AS changed_paths,
-            k.content_hash AS stored_hash, k.classification_version AS stored_version
+            k.content_hash AS stored_hash, k.classification_version AS stored_version,
+            k.status AS stored_status, k.dispatched_at
        FROM pull_requests pr
        LEFT JOIN pr_classifications k
          ON k.workspace_id = pr.workspace_id AND k.pull_request_id = pr.id
       WHERE pr.workspace_id = $1
         AND ($2::uuid IS NULL OR pr.repository_id = $2)
+        AND ($4::uuid[] IS NULL OR pr.id = ANY($4::uuid[]))
         AND COALESCE(k.human_corrected, false) = false
+        AND (${unclaimedClause('k', '$5')} OR ($6::text IS NOT NULL AND k.run_id = $6))
       ORDER BY COALESCE(pr.merged_at, pr.opened_at) DESC
       LIMIT $3`,
-    [workspaceId, options.repositoryId ?? null, options.limit ?? 100],
+    [
+      workspaceId,
+      options.repositoryId ?? null,
+      options.limit ?? 100,
+      requested,
+      reclaimBefore(options.now),
+      options.includeClaimedBy ?? null,
+    ],
   );
 
   return rows
@@ -197,10 +187,16 @@ export async function listEligible(
       } satisfies ClassificationInput,
       storedHash: row.stored_hash,
       storedVersion: row.stored_version,
+      // A claim the query let through is either one the TTL expired or one the caller asked for
+      // by run id. Its hash is current — it was written at dispatch — so the content comparison
+      // below would drop it. Being claimed is itself the reason it is here.
+      reclaimed: row.stored_status === 'pending',
     }))
     .filter(
-      ({ input, storedHash, storedVersion }) =>
-        storedVersion !== classificationVersion() || storedHash !== contentHash(input),
+      ({ input, storedHash, storedVersion, reclaimed }) =>
+        reclaimed ||
+        storedVersion !== classificationVersion() ||
+        storedHash !== contentHash(input),
     )
     .map(({ input }) => input);
 }
@@ -237,6 +233,8 @@ export async function recordClassification(
            failure_reason = EXCLUDED.failure_reason,
            content_hash = EXCLUDED.content_hash,
            classification_version = EXCLUDED.classification_version,
+           run_id = NULL,
+           dispatched_at = NULL,
            updated_at = now()
      WHERE pr_classifications.human_corrected = false`,
     [
@@ -251,6 +249,48 @@ export async function recordClassification(
       classificationVersion(),
     ],
   );
+}
+
+/**
+ * Write a result against the claim a dispatch left behind, for a pull request the caller no longer
+ * holds an input for — it changed, or was corrected, between dispatch and delivery.
+ *
+ * That result was paid for. Storing it against the claim is what keeps "charged" and "recorded"
+ * the same set: the alternative, which classification did until this existed, is a charge with
+ * nothing to show for it and a row that is neither classified nor failed. Returns false when there
+ * was no claim to resolve, which is a genuine drop and is counted as one.
+ */
+export async function recordClassificationForClaim(
+  db: Queryable,
+  workspaceId: string,
+  pullRequestId: string,
+  result:
+    | { status: 'classified'; workType: WorkType; confidence: number; rationale: string }
+    | { status: 'failed'; reason: string },
+): Promise<boolean> {
+  const { rows } = await db.query<{ pull_request_id: string }>(
+    `UPDATE pr_classifications
+        SET status = $3,
+            work_type = $4,
+            confidence = $5,
+            rationale = $6,
+            failure_reason = $7,
+            run_id = NULL,
+            dispatched_at = NULL,
+            updated_at = now()
+      WHERE workspace_id = $1 AND pull_request_id = $2 AND human_corrected = false
+      RETURNING pull_request_id`,
+    [
+      workspaceId,
+      pullRequestId,
+      result.status,
+      result.status === 'classified' ? result.workType : null,
+      result.status === 'classified' ? result.confidence : null,
+      result.status === 'classified' ? result.rationale : null,
+      result.status === 'failed' ? result.reason : null,
+    ],
+  );
+  return rows.length > 0;
 }
 
 /**

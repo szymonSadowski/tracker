@@ -25,8 +25,7 @@ import type {
   AiOutcome,
   AiRequest,
   AiTask,
-  BatchAiProvider,
-  SyncAiProvider,
+  AiProvider,
 } from '../../src/ai/provider';
 import { affordablePrefix, periodElapsed, SpendMeter, usageCents } from '../../src/ai/spend';
 import {
@@ -49,8 +48,7 @@ const SCORED = {
   rationale: 'One small change with a subtle boundary condition.',
 };
 
-class FakeSyncProvider implements SyncAiProvider {
-  readonly kind = 'sync' as const;
+class FakeSyncProvider implements AiProvider {
   readonly name = 'fake';
   readonly model = 'fake-model';
   seen: AiRequest[] = [];
@@ -62,27 +60,27 @@ class FakeSyncProvider implements SyncAiProvider {
       this.seen.push(request);
       await onItem(this.answer(request.customId));
     }
+    return undefined;
   }
 }
 
-/** Submit and return; results land later, or never. Exactly the shape D11 was written about. */
-class FakeBatchProvider implements BatchAiProvider {
-  readonly kind = 'batch' as const;
+/** Defer and return; results land later, or never. Exactly the shape D11 was written about. */
+class FakeBatchProvider implements AiProvider {
   readonly name = 'fake-batch';
   readonly model = 'fake-model';
   submitted: AiRequest[][] = [];
   finished = false;
   outcomes: AiOutcome[] = [];
 
-  async submit(_task: AiTask, requests: readonly AiRequest[]) {
+  async run(_task: AiTask, requests: readonly AiRequest[]) {
     this.submitted.push([...requests]);
-    return { batchId: `batch-${this.submitted.length}` };
+    return { token: `batch-${this.submitted.length}` };
   }
-  async ended() {
-    return this.finished;
-  }
-  async results() {
-    return this.outcomes;
+
+  async resume(_token: string, onItem: (outcome: AiOutcome) => Promise<void>) {
+    if (!this.finished) return { pending: true };
+    for (const outcome of this.outcomes) await onItem(outcome);
+    return { pending: false };
   }
 }
 
@@ -96,7 +94,7 @@ const DEFAULT_FILES: RestFile[] = [
   },
 ];
 
-function deps(provider: SyncAiProvider | BatchAiProvider, batchSize?: number) {
+function deps(provider: AiProvider, batchSize?: number) {
   return {
     provider,
     rest: { listPullRequestFiles: async () => DEFAULT_FILES } as never,

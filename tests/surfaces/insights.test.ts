@@ -35,7 +35,61 @@ import {
   recordInsight,
   saveInsightSettings,
 } from '../../src/insights/store';
-import { AccessDeniedError } from '../../src/auth/access';
+import { AccessDeniedError, type WorkspaceAccess } from '../../src/auth/access';
+import {
+  correctComplexity,
+  setClassificationEnabled,
+  setInsightsEnabled,
+} from '../../src/surfaces/ai-actions';
+import { complexityDisplay } from '../../src/surfaces/pull-request-row';
+import { countJobs } from '../../src/jobs/queue';
+import type { PullRequestListItem } from '../../src/analysis/aggregate';
+
+/** A resolved access, as the request context would hand it to an action. */
+function accessFor(workspaceId: string, userId: string, role: 'owner' | 'member'): WorkspaceAccess {
+  return {
+    workspaceId,
+    user: {
+      id: userId,
+      githubUserId: 1,
+      githubNodeId: 'U_1',
+      login: 'member',
+      name: null,
+      avatarUrl: null,
+    },
+    role,
+    visibleRepositories: [],
+    visibleRepositoryIds: [],
+  };
+}
+
+/** A list row with no insight, as `listPullRequests` returns one. */
+const LIST_ROW: PullRequestListItem = {
+  id: 'pr-1',
+  number: 1,
+  title: 'a change',
+  url: null,
+  state: 'merged',
+  repositoryFullName: 'acme/repo',
+  authorLogin: 'ada',
+  authorContributorId: null,
+  mergedAt: null,
+  openedAt: new Date(0),
+  cycleTimeSeconds: null,
+  timeToFirstReviewSeconds: null,
+  additions: null,
+  deletions: null,
+  filesChanged: null,
+  sizeBucket: null,
+  complexityScore: null,
+  complexityBand: null,
+  description: null,
+  scoreRationale: null,
+  diffTruncated: false,
+  complexityCorrected: false,
+  insightFailureReason: null,
+  insightStatus: null,
+};
 
 const db = databaseFixture();
 
@@ -208,16 +262,51 @@ describe('the analyze control', () => {
     expect((await insightState(db(), workspaceId)).canRequest).toBe(false);
   });
 
-  it('appears only on rows with no insight and none in flight', async () => {
-    const { readFileSync } = await import('node:fs');
-    const page = readFileSync('app/w/[workspaceId]/pulls/page.tsx', 'utf8');
+  it('appears only on rows with no insight and none in flight', () => {
+    const row = (overrides: Partial<PullRequestListItem>) =>
+      ({ ...LIST_ROW, ...overrides }) as PullRequestListItem;
 
-    // The condition, read from the source: permitted, not pending, and no band.
-    expect(page).toMatch(/canRequest && !pending && pullRequest\.complexityBand === null/);
-    expect(page).toMatch(/AI Analyze/);
-    // And a page render never generates anything: the control posts to an action, it is not a
-    // side effect of rendering (design D1).
-    expect(page).not.toMatch(/generateInsights|requestInsight\(/);
+    // Permitted, nothing stored, nothing in flight: there is something to ask for.
+    expect(complexityDisplay(row({}), { canRequest: true })).toMatchObject({
+      kind: 'absent',
+      canAnalyze: true,
+    });
+
+    // A run is already in flight for this row: asking again would pay twice.
+    expect(
+      complexityDisplay(row({ insightStatus: 'pending' }), { canRequest: true }),
+    ).toMatchObject({ kind: 'pending', canAnalyze: false });
+
+    // It already carries an insight.
+    expect(
+      complexityDisplay(row({ complexityBand: 'high', complexityScore: 4 }), {
+        canRequest: true,
+      }),
+    ).toMatchObject({ kind: 'insight', canAnalyze: false });
+
+    // Insights are off, or no provider is configured: no control at all.
+    expect(complexityDisplay(row({}), { canRequest: false })).toMatchObject({
+      kind: 'absent',
+      canAnalyze: false,
+    });
+  });
+
+  it('is a decision about stored values, and deciding it starts nothing (design D1)', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    const pr = await seedPr(workspaceId, repositoryId, author.id);
+    await saveInsightSettings(db(), workspaceId, { enabled: true });
+
+    const scope = workspaceScope(db(), workspaceId);
+    const [listed] = await listPullRequests(scope, {
+      period: { start: at(-48), end: at(48), label: 'window' },
+      repositoryIds: [repositoryId],
+    });
+    complexityDisplay(listed!, { canRequest: true });
+
+    // Reading the list and deciding what each row offers enqueues nothing: a run happens because
+    // somebody asked, never as a side effect of rendering.
+    expect(await countJobs(db(), { workspaceId })).toBe(0);
+    expect(pr.id).toBeTruthy();
   });
 });
 
@@ -388,18 +477,23 @@ describe('the owner-only correction', () => {
     const pr = await seedPr(workspaceId, repositoryId, author.id);
     const member = await seedUser(db(), { login: 'member' });
 
-    // The store itself does not authorize — the action does, and it does so before reaching here.
-    // What is asserted is that a non-owner never gets that far: `requireWorkspaceAccess` with
-    // `requireOwner` is the only path to `overrideComplexity`.
-    const { readFileSync } = await import('node:fs');
-    const action = readFileSync('app/w/[workspaceId]/settings/actions.ts', 'utf8');
-    expect(action).toMatch(/overrideComplexityAction[\s\S]*requireOwner: true/);
-    expect(action).toMatch(/toggleInsightsAction[\s\S]*requireOwner\(workspaceId\)/);
-    // Enabling permits generation; it does not start it. The toggle enqueues nothing at all
-    // (design D12, spec: "Insights are enabled for a workspace").
-    expect(action).not.toMatch(/workspace\.generate_insights/);
-    expect(action).toMatch(/toggleClassificationAction[\s\S]*workspace\.classify_pull_requests/);
-    expect(AccessDeniedError).toBeTruthy();
+    // A member reaches the correction and is refused. The store itself does not authorize; this
+    // is the layer that does, and it is now a function rather than a rule inside a server action.
+    await expect(
+      correctComplexity(db(), accessFor(workspaceId, member.id, 'member'), {
+        pullRequestId: pr.id,
+        score: 4,
+        correctedBy: member.id,
+      }),
+    ).rejects.toBeInstanceOf(AccessDeniedError);
+
+    // So is turning either feature on.
+    await expect(
+      setInsightsEnabled(db(), accessFor(workspaceId, member.id, 'member'), true),
+    ).rejects.toBeInstanceOf(AccessDeniedError);
+    await expect(
+      setClassificationEnabled(db(), accessFor(workspaceId, member.id, 'member'), true),
+    ).rejects.toBeInstanceOf(AccessDeniedError);
 
     // And the write it guards behaves as specified once reached.
     await overrideComplexity(db(), workspaceId, pr.id, 4, member.id);

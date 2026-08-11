@@ -18,15 +18,11 @@ import {
   finishSyncRun,
   getRepository,
   listRepositories,
-  markHistoryComplete,
-  markHistoryFailed,
-  markHistoryPaused,
-  markHistorySyncStarted,
-  recordHistoryProgress,
   startSyncRun,
   type HistoryState,
   type RepositoryRecord,
 } from '../repositories/store';
+import { recordHistory } from '../repositories/lifecycle';
 import { graphQLFilesPaging, mapGraphQLPullRequest } from './graphql-map';
 import { completeFileList } from './files';
 import { persistPullRequest } from './normalize';
@@ -102,7 +98,7 @@ export async function runHistorySync(
   // (spec: "Requested range is already covered").
   if (coversRange(repository, input.from)) return { ...idle, alreadyCovered: true };
 
-  await markHistorySyncStarted(database, repository.id, input.from);
+  await recordHistory(database, repository.id, { kind: 'started', requestedFrom: input.from });
   const syncRunId = await startSyncRun(database, {
     workspaceId: input.workspaceId,
     repositoryId: repository.id,
@@ -200,14 +196,14 @@ export async function runHistorySync(
         coveredFrom = earliest(coveredFrom, oldestOnPage);
       }
 
-      await recordHistoryProgress(database, repository.id, cursor, coveredFrom);
+      await recordHistory(database, repository.id, { kind: 'progressed', cursor, coveredFrom });
       if (complete) break;
     }
 
     if (complete) {
-      await markHistoryComplete(database, repository.id, { reachedEnd, coveredFrom });
+      await recordHistory(database, repository.id, { kind: 'completed', reachedEnd, coveredFrom });
     } else if (pausedForRateLimit) {
-      await markHistoryPaused(database, repository.id);
+      await recordHistory(database, repository.id, { kind: 'paused' });
     }
 
     await finishSyncRun(database, syncRunId, {
@@ -257,7 +253,7 @@ export async function runHistorySync(
       error: message,
       cursor,
     });
-    await markHistoryFailed(database, repository.id, message);
+    await recordHistory(database, repository.id, { kind: 'failed', error: message });
     throw error;
   }
 }

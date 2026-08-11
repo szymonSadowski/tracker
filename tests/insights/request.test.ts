@@ -21,6 +21,8 @@ import {
 } from '../helpers/factories';
 import { analyzePullRequest } from '../../src/analysis/service';
 import { requestInsight } from '../../src/insights/request';
+import { requestInsightFor } from '../../src/surfaces/ai-actions';
+import { AccessDeniedError, type WorkspaceAccess } from '../../src/auth/access';
 import { ESTIMATED_CENTS_PER_INSIGHT } from '../../src/insights/service';
 import { claimInsights, listEligible, saveInsightSettings } from '../../src/insights/store';
 
@@ -242,20 +244,81 @@ describe('a member asks for a pull request to be analyzed', () => {
 
 /**
  * Authorization is not in `requestInsight` — only the request context can answer "may this person
- * read that repository". What is asserted here is that the action establishes it before reaching
- * the enqueue, exactly as the owner-only correction does (design D10).
+ * read that repository". What is asserted here is the layer that *applies* it, which is now a
+ * function taking a resolved access rather than a rule inside a `'use server'` file that nothing
+ * could call (design D10).
  */
-describe('the analyze action', () => {
-  it('re-checks read access server-side, whatever the browser sent', async () => {
-    const { readFileSync } = await import('node:fs');
-    const action = readFileSync('app/w/[workspaceId]/pulls/actions.ts', 'utf8');
+describe('the analyze request', () => {
+  function accessFor(
+    workspaceId: string,
+    userId: string,
+    visibleRepositoryIds: string[],
+  ): WorkspaceAccess {
+    return {
+      workspaceId,
+      user: {
+        id: userId,
+        githubUserId: 1,
+        githubNodeId: 'U_1',
+        login: 'ada',
+        name: null,
+        avatarUrl: null,
+      },
+      role: 'member',
+      visibleRepositories: [],
+      visibleRepositoryIds,
+    };
+  }
 
-    expect(action).toMatch(/requestInsightAction[\s\S]*requireWorkspaceAccess\(workspaceId\)/);
-    expect(action).toMatch(/requestInsightAction[\s\S]*assertRepositoryVisible\(access,/);
-    // A pull request outside the workspace is not found rather than refused, so the action cannot
-    // be used to discover which pull requests exist.
-    expect(action).toMatch(/AccessDeniedError\('Not found'\)/);
-    // The only thing it accepts is an id: no caller-supplied text can reach the provider.
-    expect(action).not.toMatch(/formData\.get\('(content|prompt|text)'\)/);
+  const repositoryOf = async (pullRequestId: string): Promise<string> =>
+    (
+      await db().query<{ repository_id: string }>(
+        'SELECT repository_id FROM pull_requests WHERE id = $1',
+        [pullRequestId],
+      )
+    ).rows[0]!.repository_id;
+
+  it('re-checks read access server-side, whatever the browser sent', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds } = await scenario();
+
+    // A member who cannot see the repository is refused, even naming a real pull request id.
+    await expect(
+      requestInsightFor(db(), accessFor(workspaceId, memberId, []), {
+        pullRequestId: pullRequestIds[0]!,
+        requestedBy: memberId,
+      }),
+    ).rejects.toBeInstanceOf(AccessDeniedError);
+    expect(await jobCount(workspaceId)).toBe(0);
+  });
+
+  it('answers a pull request outside the workspace as not found, never as refused', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds } = await scenario();
+    const repositoryId = await repositoryOf(pullRequestIds[0]!);
+
+    // "Not found" rather than "forbidden", so the control cannot be used to discover which pull
+    // requests exist.
+    await expect(
+      requestInsightFor(db(), accessFor(workspaceId, memberId, [repositoryId]), {
+        pullRequestId: '00000000-0000-0000-0000-000000000000',
+        requestedBy: memberId,
+      }),
+    ).rejects.toThrow('Not found');
+  });
+
+  it('enqueues for a member who can see the repository, and calls no model doing it', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds } = await scenario();
+    const repositoryId = await repositoryOf(pullRequestIds[0]!);
+
+    const outcome = await requestInsightFor(
+      db(),
+      accessFor(workspaceId, memberId, [repositoryId]),
+      { pullRequestId: pullRequestIds[0]!, requestedBy: memberId },
+    );
+
+    expect(outcome).toEqual({ status: 'queued' });
+    expect(await jobCount(workspaceId)).toBe(1);
   });
 });

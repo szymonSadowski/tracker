@@ -284,14 +284,15 @@ linking into the filtered pull request list.
 | `src/db/` | driver abstraction, `pg` pool, migrations, workspace scope |
 | `src/github/` | App auth, REST + GraphQL clients, rate-limit accounting |
 | `src/installations/` | GitHub App installation lifecycle, repository reconciliation |
-| `src/ingest/` | backfill, history, incremental, file fill-in, commits, normalizer, reprocess |
+| `src/ingest/` | backfill, history, incremental, file fill-in, commits, scheduled fan-out, normalizer, reprocess |
 | `src/analysis/` | metrics, churn, benchmarks, aggregation, series, settings |
-| `src/ai/` | provider selection, run orchestration, both adapters, result interpretation, hashing |
-| `src/classification/` | prompt, task definition, model, store, run orchestration |
+| `src/ai/` | provider selection, run orchestration, both adapters, result interpretation, hashing, the shared spend ledger and run claims |
+| `src/classification/` | prompt, model, store, run orchestration (task and validator included) |
 | `src/insights/` | prompt, model, bounded diff reader, store, run orchestration |
 | `src/jobs/` | queue, one-job execution, the drain operation, scheduler, handler registry, entrypoints |
-| `src/repositories/`, `src/teams/`, `src/workspaces/`, `src/auth/` | stores and access control |
-| `src/ui/` | server-rendered components, charts, formatting |
+| `src/repositories/`, `src/teams/`, `src/workspaces/`, `src/auth/` | stores, the sync lifecycle state machines, and access control |
+| `src/ui/` | server-rendered components, the plot frame and charts, formatting, surface query state |
+| `src/surfaces/` | what the pages and server actions decide: AI actions, row state, comparison scope |
 | `migrations/` | ordered SQL, applied once each, recorded in `schema_migrations` |
 | `scripts/` | migrate, reset, reprocess, recompute, rollout-check, series-timings |
 

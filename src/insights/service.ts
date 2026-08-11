@@ -21,7 +21,9 @@ import { randomUUID } from 'node:crypto';
 import { startRun, collectRun } from '../ai/run';
 import type { AiOutcome, AiProvider, AiRequest } from '../ai/provider';
 import { interpretResult, type AiValidator } from '../ai/result';
-import { affordablePrefix, SpendMeter, usageCents } from '../ai/spend';
+import { relabelRun, releaseRun } from '../ai/claims';
+import { admit, ledgerMeter, setPausedReason } from '../ai/ledger';
+import { SpendMeter, usageCents } from '../ai/spend';
 import type { Database } from '../db/driver';
 import type { GitHubRestClient } from '../github/rest';
 import type { RateLimitTracker } from '../github/rate-limit';
@@ -32,13 +34,10 @@ import { readBoundedDiff, type BoundedDiff } from './diff';
 import { isComplexityScore, type InsightInput } from './model';
 import { INSIGHT_SCHEMA, INSTRUCTION_PREFIX, pullRequestContent } from './prompt';
 import {
-  chargeInsightSpend,
   claimInsights,
   listEligible,
   recordInsight,
   recordInsightForClaim,
-  rollSpendPeriod,
-  saveInsightSettings,
 } from './store';
 
 /** Below classification (200), which is below the file fill-in (150) (design D8). */
@@ -208,39 +207,28 @@ export async function generateInsights(
     more: false,
   };
 
-  // A new period starts before the gate reads the ledger, so a workspace paused by the previous
-  // period's bound is released by time rather than by someone noticing (spec: "A spend period
-  // elapses").
-  const settings = await rollSpendPeriod(database, workspaceId);
-  if (!settings.enabled) {
-    // Off means off: no diff is retrieved and no provider call is made for this workspace.
-    return { ...idle, pausedReason: 'Insights are disabled' };
-  }
-
   const batchSize = deps.batchSize ?? INSIGHT_BATCH_SIZE;
-  const candidates = await listEligible(database, workspaceId, {
-    limit: batchSize,
-    pullRequestIds: options.pullRequestIds,
-  });
-  if (candidates.length === 0) return idle;
 
   /**
-   * The bound is checked before a single diff is fetched, so reaching it pauses the work rather
-   * than spending on it first (spec: "A spend bound is reached") — but it takes the affordable
-   * *prefix* rather than refusing the chunk. A workspace with 20 pull requests awaiting analysis
-   * and headroom for 12 should analyze 12, not zero (design D8 as amended).
+   * The shared gate (design D11, R6). The period is rolled first, so a workspace paused by the
+   * previous period's bound is released by time rather than by someone noticing; off means off, so
+   * nothing is even listed and no diff is retrieved; and the bound takes the affordable *prefix*
+   * rather than refusing the chunk — a workspace with 20 pull requests awaiting analysis and
+   * headroom for 12 should analyze 12, not zero (design D8 as amended).
    */
-  const gate = affordablePrefix({
-    eligible: candidates.length,
+  const admission = await admit(database, 'insights', workspaceId, {
     estimateCentsPerItem: ESTIMATED_CENTS_PER_INSIGHT,
-    consumedCents: settings.spendConsumedCents,
-    boundCents: settings.effectiveSpendBoundCents,
+    disabledReason: 'Insights are disabled',
+    candidates: () =>
+      listEligible(database, workspaceId, {
+        limit: batchSize,
+        pullRequestIds: options.pullRequestIds,
+      }),
   });
-  if (gate.affordable === 0) {
-    await saveInsightSettings(database, workspaceId, { pausedReason: gate.pausedReason });
-    return { ...idle, eligible: candidates.length, pausedReason: gate.pausedReason };
+  const eligible = admission.admitted;
+  if (eligible.length === 0) {
+    return { ...idle, eligible: admission.eligible, pausedReason: admission.pausedReason };
   }
-  const eligible = candidates.slice(0, gate.affordable);
 
   const metricSettings = await loadMetricSettings(database, workspaceId);
   const requests: AiRequest[] = [];
@@ -280,11 +268,11 @@ export async function generateInsights(
   }
 
   if (requests.length === 0) {
-    return { ...idle, eligible: candidates.length, pausedReason };
+    return { ...idle, eligible: admission.eligible, pausedReason };
   }
 
   const tally: InsightTally = { insighted: 0, failed: 0, dropped: 0 };
-  const meter = new SpendMeter((cents) => chargeInsightSpend(database, workspaceId, cents));
+  const meter = ledgerMeter(database, 'insights', workspaceId);
   const runId = randomUUID();
 
   /**
@@ -302,23 +290,37 @@ export async function generateInsights(
     ),
   );
 
-  const handle = await startRun(database, workspaceId, deps.provider, {
-    feature: 'insights',
-    task: {
-      instructionPrefix: INSTRUCTION_PREFIX,
-      schema: INSIGHT_SCHEMA as unknown as { [key: string]: unknown },
-      schemaName: 'pull_request_insight',
-      maxTokens: MAX_TOKENS_PER_INSIGHT,
-      model: deps.provider.model,
-      effort: 'medium',
-    },
-    requests,
-    onResult: writer(database, workspaceId, inputs, truncation, tally, meter),
-    priority: INSIGHT_JOB_PRIORITY,
-  });
+  let handle;
+  try {
+    handle = await startRun(database, workspaceId, deps.provider, {
+      feature: 'insights',
+      task: {
+        instructionPrefix: INSTRUCTION_PREFIX,
+        schema: INSIGHT_SCHEMA as unknown as { [key: string]: unknown },
+        schemaName: 'pull_request_insight',
+        maxTokens: MAX_TOKENS_PER_INSIGHT,
+        model: deps.provider.model,
+        effort: 'medium',
+      },
+      requests,
+      onResult: writer(database, workspaceId, inputs, truncation, tally, meter),
+      priority: INSIGHT_JOB_PRIORITY,
+    });
+  } catch (error) {
+    // Nothing was dispatched, so nothing is owed: the claims go back and these pull requests are
+    // eligible again immediately rather than after the run TTL.
+    await releaseRun(database, 'insights', workspaceId, runId);
+    throw error;
+  }
+
+  // A batching provider names the run only once it has accepted it, and the collecting job is
+  // given that name and nothing else. The claims move to it so the collector can find them.
+  if (handle.state === 'submitted') {
+    await relabelRun(database, 'insights', workspaceId, runId, handle.runId);
+  }
   await meter.flush();
 
-  await saveInsightSettings(database, workspaceId, { pausedReason });
+  await setPausedReason(database, 'insights', workspaceId, pausedReason);
 
   /**
    * Progress is what this pass *dispatched*, not what it received. Requiring a delivered result is
@@ -340,7 +342,7 @@ export async function generateInsights(
   }
 
   return {
-    eligible: candidates.length,
+    eligible: admission.eligible,
     requested: requests.length,
     dispatched: requests.length,
     insighted: tally.insighted,
@@ -374,7 +376,7 @@ export async function collectInsights(
   deps: Pick<InsightDeps, 'provider'>,
 ): Promise<CollectInsightsOutcome> {
   const tally: InsightTally = { insighted: 0, failed: 0, dropped: 0 };
-  const meter = new SpendMeter((cents) => chargeInsightSpend(database, workspaceId, cents));
+  const meter = ledgerMeter(database, 'insights', workspaceId);
 
   const { pending } = await collectRun(database, workspaceId, deps.provider, batchId, {
     feature: 'insights',

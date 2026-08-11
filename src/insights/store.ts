@@ -8,7 +8,13 @@
  */
 import type { Queryable } from '../db/driver';
 import { providerState, type ProviderState } from '../ai/config';
-import { periodElapsed } from '../ai/spend';
+import {
+  claimForRun,
+  isClaimed as claimHeld,
+  reclaimBefore,
+  unclaimedClause,
+  RUN_TTL_MS,
+} from '../ai/claims';
 import { aiDefaults } from '../config/env';
 import {
   bandForScore,
@@ -78,53 +84,11 @@ export async function loadInsightSettings(
   };
 }
 
-/**
- * Start a new spend period when the last one has elapsed (spec: "A spend period elapses").
- *
- * Without this the bound is a lifetime bound: `spend_period_start` was written and read but never
- * compared to now, so a workspace that once reached its bound stayed paused with no way back
- * (design D11). Called before the gate, so a new period unpauses a workspace rather than waiting
- * for someone to notice.
+/*
+ * The spend period, the charge, and the admission gate live in `../ai/ledger`, against both
+ * features' settings tables. They were implemented here and in `classification/store` identically,
+ * differing only in the table name.
  */
-export async function rollSpendPeriod(
-  db: Queryable,
-  workspaceId: string,
-  now: Date = new Date(),
-): Promise<InsightSettings> {
-  const settings = await loadInsightSettings(db, workspaceId);
-  if (!periodElapsed(settings.spendPeriodStart, now)) return settings;
-  return saveInsightSettings(db, workspaceId, {
-    spendConsumedCents: 0,
-    spendPeriodStart: now,
-    // A pause the previous period's bound caused does not survive it. A pause for another reason
-    // is re-established by the next pass that hits it.
-    pausedReason: null,
-  });
-}
-
-/**
- * Charge the ledger for work the provider delivered (design D11).
- *
- * An increment rather than a write of a computed total, because results land concurrently and
- * from more than one pass: read-modify-write here would lose charges. Consumption is only ever
- * moved by a delivered result — a dispatch that never returns costs nothing, which is correct,
- * because it also produced nothing.
- */
-export async function chargeInsightSpend(
-  db: Queryable,
-  workspaceId: string,
-  cents: number,
-): Promise<void> {
-  if (cents <= 0) return;
-  await db.query(
-    `INSERT INTO workspace_insight_settings (workspace_id, spend_consumed_cents)
-     VALUES ($1, $2)
-     ON CONFLICT (workspace_id) DO UPDATE
-       SET spend_consumed_cents = workspace_insight_settings.spend_consumed_cents + $2,
-           updated_at = now()`,
-    [workspaceId, Math.round(cents)],
-  );
-}
 
 export async function saveInsightSettings(
   db: Queryable,
@@ -159,14 +123,10 @@ export async function saveInsightSettings(
 }
 
 /**
- * How long a dispatched run may stay unresolved before its claim is reclaimed.
- *
- * Sized for the batch path: Anthropic Message Batches are documented to complete within 24 hours,
- * so anything older than that has not been collected and is not going to be. A batch that never
- * returns must not strand its pull requests permanently — degrading to absence is what the feature
- * promises (design D11).
+ * How long a dispatched run may stay unresolved before its claim is reclaimed. Both AI features
+ * share it; see `../ai/claims` for why it is the length it is.
  */
-export const INSIGHT_RUN_TTL_MS = 26 * 3600_000;
+export const INSIGHT_RUN_TTL_MS = RUN_TTL_MS;
 
 /**
  * Pull requests eligible for an insight: those whose insight inputs changed, or whose revision is
@@ -192,8 +152,7 @@ export async function listEligible(
     now?: Date;
   } = {},
 ): Promise<InsightInput[]> {
-  const now = options.now ?? new Date();
-  const claimCutoff = new Date(now.getTime() - INSIGHT_RUN_TTL_MS);
+  const claimCutoff = reclaimBefore(options.now);
   const requested = options.pullRequestIds ? [...options.pullRequestIds] : null;
   if (requested !== null && requested.length === 0) return [];
 
@@ -234,9 +193,7 @@ export async function listEligible(
         AND COALESCE(i.human_corrected, false) = false
         -- A claim younger than the run TTL holds the pull request; an older one has been
         -- abandoned by whatever dispatched it and is reclaimed here.
-        AND (i.status IS DISTINCT FROM 'pending'
-             OR i.dispatched_at IS NULL
-             OR i.dispatched_at < $5)
+        AND ${unclaimedClause('i', '$5')}
       ORDER BY COALESCE(pr.merged_at, pr.opened_at) DESC
       LIMIT $3`,
     [
@@ -291,30 +248,17 @@ export async function claimInsights(
   runId: string,
   inputs: readonly InsightInput[],
 ): Promise<void> {
-  const version = insightVersion();
-  for (const input of inputs) {
-    await db.query(
-      `INSERT INTO pr_insights
-         (workspace_id, pull_request_id, status, content_hash, insight_version, run_id,
-          dispatched_at)
-       VALUES ($1,$2,'pending',$3,$4,$5, now())
-       ON CONFLICT (workspace_id, pull_request_id) DO UPDATE
-         SET status = 'pending',
-             complexity_score = NULL,
-             complexity_band = NULL,
-             description = NULL,
-             score_rationale = NULL,
-             failure_reason = NULL,
-             diff_truncated = false,
-             content_hash = EXCLUDED.content_hash,
-             insight_version = EXCLUDED.insight_version,
-             run_id = EXCLUDED.run_id,
-             dispatched_at = EXCLUDED.dispatched_at,
-             updated_at = now()
-         WHERE pr_insights.human_corrected = false`,
-      [workspaceId, input.pullRequestId, insightContentHash(input), version, runId],
-    );
-  }
+  await claimForRun(
+    db,
+    'insights',
+    workspaceId,
+    runId,
+    insightVersion(),
+    inputs.map((input) => ({
+      pullRequestId: input.pullRequestId,
+      contentHash: insightContentHash(input),
+    })),
+  );
 }
 
 /** Whether a run is currently outstanding for this pull request — what makes a click idempotent. */
@@ -324,13 +268,7 @@ export async function isClaimed(
   pullRequestId: string,
   now: Date = new Date(),
 ): Promise<boolean> {
-  const { rows } = await db.query<{ claimed: boolean }>(
-    `SELECT true AS claimed FROM pr_insights
-      WHERE workspace_id = $1 AND pull_request_id = $2 AND status = 'pending'
-        AND dispatched_at IS NOT NULL AND dispatched_at >= $3`,
-    [workspaceId, pullRequestId, new Date(now.getTime() - INSIGHT_RUN_TTL_MS)],
-  );
-  return rows.length > 0;
+  return claimHeld(db, 'insights', workspaceId, pullRequestId, now);
 }
 
 export type InsightResult =

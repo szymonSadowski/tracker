@@ -10,15 +10,14 @@
 import type { Database, Queryable } from '../db/driver';
 import type { GitHubGraphQLClient } from '../github/graphql';
 import type { RateLimitTracker } from '../github/rate-limit';
-import { enqueue } from '../jobs/queue';
+import { fanOutToRepositories } from './fan-out';
 import { recordCoverage } from '../repositories/coverage';
 import {
   finishSyncRun,
   getRepository,
-  listRepositories,
-  recordSyncFailure,
   startSyncRun,
 } from '../repositories/store';
+import { recordSync } from '../repositories/lifecycle';
 import { mapGraphQLActor } from './graphql-map';
 import { parseDate, type NormalizedRepositoryCommit } from './model';
 import { upsertContributor } from './normalize';
@@ -141,22 +140,12 @@ export async function enqueueWorkspaceCommitSyncs(
   options: { windowDays: number; now?: Date },
 ): Promise<number> {
   const now = options.now ?? new Date();
-  return database.transaction(async (tx) => {
-    const repositories = await listRepositories(tx, workspaceId, { inScopeOnly: true });
-    let enqueued = 0;
-    for (const repository of repositories) {
-      if (repository.backfillState !== 'complete') continue;
-      const since = new Date(now.getTime() - options.windowDays * 24 * 3600_000);
-      const job = await enqueue(tx, {
-        workspaceId,
-        type: 'repository.commit_sync',
-        payload: { repositoryId: repository.id, since: since.toISOString() },
-        dedupeKey: `commit_sync:${repository.id}`,
-        priority: COMMIT_SYNC_JOB_PRIORITY,
-      });
-      if (job) enqueued++;
-    }
-    return enqueued;
+  const since = new Date(now.getTime() - options.windowDays * 24 * 3600_000);
+  return fanOutToRepositories(database, workspaceId, {
+    type: 'repository.commit_sync',
+    keyPrefix: 'commit_sync',
+    priority: COMMIT_SYNC_JOB_PRIORITY,
+    payload: (repository) => ({ repositoryId: repository.id, since: since.toISOString() }),
   });
 }
 
@@ -281,7 +270,7 @@ export async function runDefaultBranchCommitSync(
       error: message,
       cursor,
     });
-    await recordSyncFailure(database, repository.id, message);
+    await recordSync(database, repository.id, { kind: 'failed', error: message });
     throw error;
   }
 }

@@ -13,14 +13,10 @@ import { enqueue } from '../jobs/queue';
 import {
   finishSyncRun,
   getRepository,
-  markBackfillComplete,
-  markBackfillStarted,
-  recordBackfillProgress,
-  recordSyncFailure,
-  recordSyncSuccess,
   startSyncRun,
   type RepositoryRecord,
 } from '../repositories/store';
+import { recordBackfill, recordSync } from '../repositories/lifecycle';
 import { graphQLFilesPaging, mapGraphQLPullRequest } from './graphql-map';
 import { completeFileList } from './files';
 import { persistPullRequest } from './normalize';
@@ -64,7 +60,7 @@ export async function runBackfill(
 
   const windowStart =
     repository.backfillWindowStart ?? backfillWindowStart(deps.backfillWindowDays, now);
-  await markBackfillStarted(database, repository.id, windowStart);
+  await recordBackfill(database, repository.id, { kind: 'started', windowStart });
   const syncRunId = await startSyncRun(database, {
     workspaceId: input.workspaceId,
     repositoryId: repository.id,
@@ -127,7 +123,7 @@ export async function runBackfill(
       }
 
       cursor = page.endCursor;
-      await recordBackfillProgress(database, repository.id, cursor);
+      await recordBackfill(database, repository.id, { kind: 'progressed', cursor });
 
       if (reachedWindowEdge || !page.hasNextPage) {
         complete = true;
@@ -136,8 +132,8 @@ export async function runBackfill(
     }
 
     if (complete) {
-      await markBackfillComplete(database, repository.id);
-      await recordSyncSuccess(database, repository.id, now);
+      await recordBackfill(database, repository.id, { kind: 'completed' });
+      await recordSync(database, repository.id, { kind: 'succeeded', syncedThrough: now });
     }
     await finishSyncRun(database, syncRunId, {
       status: complete ? 'succeeded' : 'paused',
@@ -167,7 +163,7 @@ export async function runBackfill(
       error: message,
       cursor,
     });
-    await recordSyncFailure(database, repository.id, message);
+    await recordSync(database, repository.id, { kind: 'failed', error: message });
     throw error;
   }
 }

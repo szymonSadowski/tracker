@@ -17,6 +17,13 @@ import { analyzePullRequest } from '../../src/analysis/service.js';
 import { listPullRequests, periodOfDays, teamMetrics } from '../../src/analysis/aggregate.js';
 import { AccessDeniedError, allowAll, resolveWorkspaceAccess } from '../../src/auth/access.js';
 import { assignContributor, createTeam } from '../../src/teams/store.js';
+import type { BenchmarkThreshold } from '../../src/analysis/benchmarks.js';
+import {
+  personalComparison,
+  teamComparison,
+  thresholdFor,
+  tierFor,
+} from '../../src/surfaces/comparison.js';
 
 const db = databaseFixture();
 
@@ -148,22 +155,39 @@ describe('no cross-person ranking', () => {
  * next person to read them side by side is to make them match — this is what fails when they do.
  */
 describe('no industry norm on a personal surface', () => {
-  const PERSONAL_PAGES = [
-    'app/w/[workspaceId]/me/page.tsx',
-    'app/w/[workspaceId]/people/[contributorId]/page.tsx',
+  const thresholds: BenchmarkThreshold[] = [
+    {
+      metric: 'cycle_time',
+      tier: 'needs_focus',
+      lowerBound: 3600,
+      upperBound: null,
+      unit: 'seconds',
+      source: 'a study',
+      studyDate: new Date('2026-01-01T00:00:00Z'),
+    },
+    {
+      metric: 'rework_rate',
+      tier: 'needs_focus',
+      lowerBound: 0.2,
+      upperBound: null,
+      unit: 'share',
+      source: 'a study',
+      studyDate: new Date('2026-01-01T00:00:00Z'),
+    },
   ];
 
-  it('passes no benchmark assignment or threshold into a chart', () => {
-    const offenders: string[] = [];
-    for (const file of PERSONAL_PAGES) {
-      const source = readFileSync(file, 'utf8');
-      // The props a chart takes to render a tier, a band, or a threshold rule.
-      for (const prop of ['benchmark', 'benchmarks', 'reworkThreshold', 'refactorThreshold']) {
-        if (new RegExp(`\\b${prop}=\\{`).test(source)) offenders.push(`${file}: ${prop}=`);
-      }
-      if (/BenchmarkTier/.test(source)) offenders.push(`${file}: BenchmarkTier`);
-    }
-    expect(offenders).toEqual([]);
+  it('offers a personal surface no tier and no threshold to draw', () => {
+    // A personal scope has nowhere to put a norm — not an empty one, none. Passing a benchmark to
+    // a chart from this surface is a compile error, not something a reviewer has to notice.
+    expect(tierFor(personalComparison, 'cycle_time')).toBeUndefined();
+    expect(thresholdFor(personalComparison, 'rework_rate')).toBeNull();
+  });
+
+  it('offers a team surface the same figures, because a norm is meaningful about a group', () => {
+    const team = teamComparison({ cycle_time: 7200 }, thresholds);
+
+    expect(tierFor(team, 'cycle_time')).toMatchObject({ tier: 'needs_focus' });
+    expect(thresholdFor(team, 'rework_rate')).toBe(0.2);
   });
 
   it('still shows the neutral affordances the team view shows', () => {
@@ -171,6 +195,8 @@ describe('no industry norm on a personal surface', () => {
 
     // Drill-through, the churn coverage statement, and the shares/lines toggle are facts about the
     // data, not judgments about the person, so withholding them is a loss and not a protection.
+    // Read from the source because what is asserted is that the *page* passes them, and a page is
+    // still the one thing here with no callable interface.
     expect(source).toMatch(/drillThrough=\{/);
     expect(source).toMatch(/coveredFrom=\{/);
     expect(source).toMatch(/toggleHref=\{/);

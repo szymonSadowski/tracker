@@ -24,6 +24,7 @@ import { workMixSeries } from '../../src/analysis/series';
 import {
   collectClassificationBatch,
   startClassificationBatch,
+  validateClassification,
   CLASSIFICATION_JOB_PRIORITY,
 } from '../../src/classification/service';
 import { FILL_IN_JOB_PRIORITY } from '../../src/ingest/file-fill-in';
@@ -36,17 +37,12 @@ import {
 } from '../../src/classification/store';
 import { contentHash, type ClassificationInput } from '../../src/classification/model';
 import { pullRequestContent } from '../../src/classification/prompt';
-import { interpretResult } from '../../src/classification/provider';
+import { interpretResult } from '../../src/ai/result';
 import { resolveProvider } from '../../src/ai/resolve';
+import { RUN_TTL_MS } from '../../src/ai/claims';
 import { countJobs } from '../../src/jobs/queue';
 import { handlers } from '../../src/jobs/handlers';
-import type {
-  AiOutcome,
-  AiRequest,
-  AiTask,
-  BatchAiProvider,
-  SyncAiProvider,
-} from '../../src/ai/provider';
+import type { AiOutcome, AiProvider, AiRequest, AiTask } from '../../src/ai/provider';
 
 const db = databaseFixture();
 
@@ -56,8 +52,7 @@ const db = databaseFixture();
  * It answers with raw model payloads rather than interpreted outcomes, because the point of the
  * seam is that the *feature* decides what a payload means (design D2).
  */
-class FakeProvider implements BatchAiProvider {
-  readonly kind = 'batch' as const;
+class FakeProvider implements AiProvider {
   readonly name = 'fake';
   readonly model = 'fake-model';
   submitted: AiRequest[][] = [];
@@ -67,24 +62,24 @@ class FakeProvider implements BatchAiProvider {
 
   constructor(private readonly answers: (customId: string) => AiOutcome) {}
 
-  async submit(_task: AiTask, requests: readonly AiRequest[]) {
+  /** Defers, as a batching provider does: nothing is answered until `resume`. */
+  async run(_task: AiTask, requests: readonly AiRequest[]) {
     this.submitted.push([...requests]);
     this.batches++;
-    return { batchId: `batch-${this.batches}` };
+    return { token: `batch-${this.batches}` };
   }
 
-  async ended() {
-    return this.polls++ >= this.endedAfter;
-  }
-
-  async results() {
-    return this.submitted.at(-1)!.map((request) => this.answers(request.customId));
+  async resume(_token: string, onItem: (outcome: AiOutcome) => Promise<void>) {
+    if (this.polls++ < this.endedAfter) return { pending: true };
+    for (const request of this.submitted.at(-1)!) {
+      await onItem(this.answers(request.customId));
+    }
+    return { pending: false };
   }
 }
 
 /** The same script over a provider with no batch mechanism (spec: ai-provider). */
-class FakeSyncProvider implements SyncAiProvider {
-  readonly kind = 'sync' as const;
+class FakeSyncProvider implements AiProvider {
   readonly name = 'fake-sync';
   readonly model = 'fake-model';
   seen: AiRequest[] = [];
@@ -96,6 +91,7 @@ class FakeSyncProvider implements SyncAiProvider {
       this.seen.push(request);
       await onItem(this.answers(request.customId));
     }
+    return undefined;
   }
 }
 
@@ -155,11 +151,14 @@ describe('the classification payload', () => {
   });
 
   it('rejects a work type outside the fixed set rather than coercing it', () => {
-    const outcome = interpretResult('pr-1', {
-      type: 'performance',
-      confidence: 0.99,
-      rationale: 'x',
-    });
+    const outcome = interpretResult(
+      {
+        customId: 'pr-1',
+        status: 'ok',
+        value: { type: 'performance', confidence: 0.99, rationale: 'x' },
+      },
+      validateClassification,
+    );
 
     expect(outcome.status).toBe('failed');
     expect(outcome.status === 'failed' && outcome.reason).toContain('outside the fixed set');
@@ -218,15 +217,12 @@ describe('failure and absence', () => {
   it('leaves pull requests unclassified and eligible when the provider is unavailable', async () => {
     const { workspaceId, repositoryId, author } = await scenario();
     await seedClassifiablePullRequest(workspaceId, repositoryId, author.id);
-    const broken: BatchAiProvider = {
-      kind: 'batch',
+    const broken: AiProvider = {
       name: 'broken',
       model: 'fake-model',
-      submit: async () => {
+      run: async () => {
         throw new Error('provider unreachable');
       },
-      ended: async () => true,
-      results: async () => [],
     };
 
     await expect(
@@ -620,5 +616,94 @@ describe('the provider dependency is confined to the worker', () => {
       /@anthropic-ai\/sdk/.test(readFileSync(file, 'utf8')),
     );
     expect(importers).toEqual([]);
+  });
+});
+
+/**
+ * The run lifecycle classification did not have (design D11).
+ *
+ * Insights gained a claim after a first real run produced nothing and consumed most of a spend
+ * bound; classification carried the same defect unfixed until the lifecycle moved below both
+ * features. These are the two things that were wrong.
+ */
+describe('a run in flight', () => {
+  it('is not submitted a second time while its batch is outstanding', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedClassifiablePullRequest(workspaceId, repositoryId, author.id);
+    const provider = new FakeProvider(classifiedAs('bug_fix'));
+
+    const first = await startClassificationBatch(db(), workspaceId, { provider });
+    expect(first.enqueued).toBe(1);
+
+    // The batch has not been collected. Before the claim, this pass re-submitted the same pull
+    // request and paid for it twice.
+    const second = await startClassificationBatch(db(), workspaceId, { provider });
+    expect(second.enqueued).toBe(0);
+    expect(provider.batches).toBe(1);
+  });
+
+  it('becomes eligible again once its claim is older than the run TTL', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedClassifiablePullRequest(workspaceId, repositoryId, author.id);
+    const provider = new FakeProvider(classifiedAs('bug_fix'));
+    await startClassificationBatch(db(), workspaceId, { provider });
+
+    // A batch that never returns must not strand its pull requests permanently.
+    await db().query(
+      `UPDATE pr_classifications SET dispatched_at = $1 WHERE status = 'pending'`,
+      [new Date(Date.now() - RUN_TTL_MS - 60_000)],
+    );
+
+    expect(await listEligible(db(), workspaceId)).toHaveLength(1);
+  });
+
+  it('gives the claim back immediately when the dispatch throws', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedClassifiablePullRequest(workspaceId, repositoryId, author.id);
+    const broken: AiProvider = {
+      name: 'broken',
+      model: 'fake-model',
+      run: async () => {
+        throw new Error('provider unreachable');
+      },
+    };
+
+    await expect(startClassificationBatch(db(), workspaceId, { provider: broken })).rejects.toThrow(
+      'provider unreachable',
+    );
+
+    // Nothing was dispatched, so nothing is owed: eligible now, not in 26 hours.
+    expect(await listEligible(db(), workspaceId)).toHaveLength(1);
+  });
+});
+
+describe('collecting a batch', () => {
+  it('records a result whose pull request changed after dispatch, rather than charging for it and dropping it', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    const pr = await seedClassifiablePullRequest(workspaceId, repositoryId, author.id);
+    const provider = new FakeProvider(classifiedAs('refactor'));
+
+    const started = await startClassificationBatch(db(), workspaceId, { provider });
+    expect(started.batchId).not.toBeNull();
+
+    // The pull request's content changes while the batch is in flight, so its hash no longer
+    // matches the one the run was built from.
+    await db().query('UPDATE pull_requests SET title = $2 WHERE id = $1', [
+      pr.id,
+      'a completely different title',
+    ]);
+
+    const collected = await collectClassificationBatch(db(), workspaceId, started.batchId!, {
+      provider,
+    });
+
+    // Paid for and recorded, against the claim the dispatch left behind — not silently dropped.
+    expect(collected.dropped).toBe(0);
+    expect(collected.classified).toBe(1);
+    const { rows } = await db().query<{ status: string; work_type: string | null }>(
+      'SELECT status, work_type FROM pr_classifications',
+    );
+    expect(rows[0]!.status).toBe('classified');
+    expect(rows[0]!.work_type).toBe('refactor');
   });
 });
