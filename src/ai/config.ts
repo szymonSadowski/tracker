@@ -9,10 +9,30 @@
 import { aiDefaults, type AiConfig } from '../config/env';
 import type { AiFeature } from './provider';
 
-export const AI_PROVIDERS = ['openai-compatible', 'anthropic'] as const;
+/**
+ * The provider identities a deployment may name.
+ *
+ * The first three answer in place, through one adapter over the AI SDK (`src/ai/sdk.ts`) — adding
+ * a fourth is a factory line there and a value here. `anthropic-batch` is the odd one: the same
+ * vendor through `messages.batches`, which accepts work and answers later. That is half the token
+ * price and the wrong shape for a member watching a row, so it is a separate identity rather than
+ * a mode of `anthropic` — what a deployment is choosing between is *cheap* and *prompt*, and that
+ * is worth having to say out loud.
+ */
+export const AI_PROVIDERS = [
+  'openai',
+  'anthropic',
+  'openai-compatible',
+  'anthropic-batch',
+] as const;
 export type AiProviderName = (typeof AI_PROVIDERS)[number];
 
-/** Used when Anthropic is selected and no model is configured. */
+/** Providers that answer within the request, through the AI SDK. */
+export function isSynchronous(provider: AiProviderName): boolean {
+  return provider !== 'anthropic-batch';
+}
+
+/** Used when either Anthropic identity is selected and no model is configured. */
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-opus-5';
 
 /**
@@ -44,7 +64,9 @@ export function resolveModel(feature: AiFeature, config: AiConfig = aiDefaults()
   const override = feature === 'classification' ? config.classificationModel : config.insightsModel;
   const model = override ?? config.model;
   if (model) return model;
-  return config.provider === 'anthropic' ? DEFAULT_ANTHROPIC_MODEL : null;
+  return config.provider === 'anthropic' || config.provider === 'anthropic-batch'
+    ? DEFAULT_ANTHROPIC_MODEL
+    : null;
 }
 
 /**

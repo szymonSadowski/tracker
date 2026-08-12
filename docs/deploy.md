@@ -110,10 +110,10 @@ browser bundle.
 
 | Variable | Notes |
 | --- | --- |
-| `AI_PROVIDER` | `openai-compatible` \| `anthropic`. **Unset means unconfigured** |
+| `AI_PROVIDER` | `openai` \| `anthropic` \| `openai-compatible` \| `anthropic-batch`. **Unset means unconfigured** |
 | `AI_BASE_URL` | required for `openai-compatible`; the chat completions root |
-| `AI_API_KEY` | required for both |
-| `AI_MODEL` | default model for every feature |
+| `AI_API_KEY` | required for all four |
+| `AI_MODEL` | default model for every feature; required except on the Anthropic identities, which default |
 | `AI_CLASSIFICATION_MODEL`, `AI_INSIGHTS_MODEL` | per-feature overrides |
 | `AI_REQUEST_TIMEOUT_MS`, `AI_MAX_CONCURRENCY`, `AI_MAX_RETRIES` | bounds on the synchronous path |
 | `AI_INSIGHT_SPEND_BOUND_CENTS` | insight spend bound per workspace per period; default `500`. Authoritative — no per-workspace value is consulted |
@@ -125,6 +125,13 @@ browser bundle.
 attempted, no job fails, and every deterministic metric is computed and displayed normally. Set but
 incoherent — unknown identity, missing key, `openai-compatible` with no base URL — fails at startup
 naming the variable.
+
+**Pick a synchronous identity unless you know you want batching.** `openai`, `anthropic`, and
+`openai-compatible` answer inside the job that asked, so a member who clicks `AI Analyze` gets a
+result on the next drain pass — about a minute on a deployment whose pages nudge the queue.
+`anthropic-batch` submits to Message Batches and answers when the batch finishes: half the token
+price, tens of minutes to a day of latency, and a poll chain in between. Correct for a bulk
+classification pass; wrong for anything a person is waiting on.
 
 Set these on the **worker only**. Nothing on the web process imports a provider adapter, and
 `import 'server-only'` in `src/ai/` makes an accidental client import a build failure.
@@ -780,9 +787,9 @@ GitHub**. Nothing is purged today; a retention policy is an open question, so pl
   Below `RATE_LIMIT_SAFETY_THRESHOLD` remaining points, non-urgent work pauses rather than fails.
 - **Classification** is off by default per workspace, is content-hashed so unchanged pull requests
   cost nothing on a re-run, and is bounded by a per-workspace spend limit checked *before* any
-  request is made. Exceeding it pauses the run with a reason visible to owners. On `anthropic` it
-  runs through Message Batches at half the standard price; an OpenAI-compatible gateway has no
-  batch mechanism, so it costs roughly twice as much per token.
+  request is made. Exceeding it pauses the run with a reason visible to owners. On `anthropic-batch` it
+  runs through Message Batches at half the standard price; every synchronous identity costs roughly
+  twice as much per token and answers immediately.
 - **Insights** are off by default per workspace and carry a much larger prompt than classification,
   because it includes diff content. Bounded at 128 KB of diff per pull request, content-hashed
   against the commit oids so an unchanged pull request costs nothing, and gated against the

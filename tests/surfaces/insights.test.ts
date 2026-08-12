@@ -564,7 +564,10 @@ describe('the distribution chart', () => {
     const unavailable = renderToStaticMarkup(
       ComplexityView({ buckets, availability: 'unavailable' }),
     );
-    expect(unavailable).toContain('provider is not responding');
+    // What this state is — every attempt failed — rather than a diagnosis nothing checked. The
+    // reason each attempt failed is stored per row, and that is where it is read.
+    expect(unavailable).toContain('Every analysis attempted so far has failed');
+    expect(unavailable).not.toContain('not responding');
   });
 
   it('renders an absent bucket as unavailable rather than as zero', () => {

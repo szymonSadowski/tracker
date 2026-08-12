@@ -161,8 +161,31 @@ above `src/ai/` names a vendor, and nothing above it knows whether the configure
   feature  ──▶  startRun(task, requests, onResult)
                      │
                      ├── batch provider  ──▶ submit + enqueue collect job ──▶ results land later
-                     └── sync provider   ──▶ HTTP per item at AI_MAX_CONCURRENCY, onResult per item
+                     └── sync provider   ──▶ one call per item at AI_MAX_CONCURRENCY, onResult per item
 ```
+
+Four identities, one of which defers:
+
+| `AI_PROVIDER` | adapter | answers |
+|---|---|---|
+| `openai` | `src/ai/sdk.ts` | inside the job |
+| `anthropic` | `src/ai/sdk.ts` | inside the job |
+| `openai-compatible` | `src/ai/sdk.ts` (+ `AI_BASE_URL`) | inside the job |
+| `anthropic-batch` | `src/ai/anthropic.ts` | when the batch finishes |
+
+The three synchronous ones share one adapter over the Vercel AI SDK, so adding a provider is a
+factory line and a value in `AI_PROVIDER` — not another transport to write, retry, bound, and test.
+Each vendor disagrees about how a constrained output is requested (OpenAI a strict `json_schema` on
+the Responses call, Anthropic a tool shape, a gateway a partial imitation of either), and absorbing
+that disagreement is the whole job of an adapter. One exception is ours to carry: an arbitrary
+gateway is sent `response_format: {type: 'json_object'}` and no schema at all, so for that identity
+the schema is rendered into the instruction block. A model asked for JSON with no shape invents one,
+and the invention arrives as a non-conforming failure that reads exactly like a bad model.
+
+`anthropic-batch` is the same vendor and model at half the token price, answering in tens of minutes
+to a day. That is the right trade for a bulk classification pass and the wrong one for a member
+watching a row after clicking `AI Analyze` — which is why *when it answers* is a separate identity
+rather than a hidden mode.
 
 `AI_PROVIDER` unset is the **unconfigured** state: features report themselves unconfigured, no
 request is attempted, and no job fails. `AI_PROVIDER` set but incoherent throws at startup naming
@@ -171,8 +194,9 @@ the variable. See `.env.example` for the full set and for what each feature tran
 Every model call happens inside a queued job. No page render, server action, or API route ever
 waits on a model, and no AI-derived surface triggers generation — they render stored rows only.
 `src/ai/provider.ts` and `src/ai/resolve.ts` carry `import 'server-only'`, so an accidental import
-from a client component is a build failure rather than a leaked key. `src/ai/anthropic.ts` is the
-only module that imports `@anthropic-ai/sdk`; the OpenAI-compatible adapter is a `fetch` call.
+from a client component is a build failure rather than a leaked key. `src/ai/anthropic.ts` and
+`src/ai/sdk.ts` are the only modules that import a model SDK at all, which a test asserts by
+directory.
 
 `src/ai/config.ts` is deliberately SDK-free — the settings surface reads provider state from it,
 and each feature's version constant folds in the resolved model id, so changing the model makes
