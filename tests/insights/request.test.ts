@@ -11,6 +11,7 @@ import { describe, expect, it, onTestFinished } from 'vitest';
 import { databaseFixture } from '../helpers/db';
 import {
   at,
+  BASE_TIME,
   seedCommit,
   seedContributor,
   seedFile,
@@ -20,11 +21,19 @@ import {
   seedWorkspace,
 } from '../helpers/factories';
 import { analyzePullRequest } from '../../src/analysis/service';
+import { listPullRequests } from '../../src/analysis/aggregate';
+import { workspaceScope } from '../../src/db/scope';
 import { requestInsight } from '../../src/insights/request';
 import { requestInsightFor } from '../../src/surfaces/ai-actions';
+import { complexityDisplay } from '../../src/surfaces/pull-request-row';
 import { AccessDeniedError, type WorkspaceAccess } from '../../src/auth/access';
 import { ESTIMATED_CENTS_PER_INSIGHT } from '../../src/insights/service';
-import { claimInsights, listEligible, saveInsightSettings } from '../../src/insights/store';
+import {
+  claimInsights,
+  insightState,
+  listEligible,
+  saveInsightSettings,
+} from '../../src/insights/store';
 
 const db = databaseFixture();
 
@@ -77,7 +86,12 @@ async function scenario(options: { enabled?: boolean; pullRequests?: number } = 
     await db().transaction((tx) => analyzePullRequest(tx, pr.id));
     pullRequestIds.push(pr.id);
   }
-  return { workspaceId: workspace.id, memberId: member.id, pullRequestIds };
+  return {
+    workspaceId: workspace.id,
+    repositoryId: repository.id,
+    memberId: member.id,
+    pullRequestIds,
+  };
 }
 
 /** Give the workspace's first pull request a delivered insight, as a completed run would. */
@@ -99,6 +113,16 @@ const jobCount = async (workspaceId: string) =>
     await db().query<{ count: number }>(
       `SELECT count(*)::int AS count FROM jobs
         WHERE workspace_id = $1 AND type = 'workspace.generate_insights'`,
+      [workspaceId],
+    )
+  ).rows[0]!.count;
+
+/** Claims written to `pr_insights` — what a dispatched run leaves, and a queued one does not. */
+const claimCount = async (workspaceId: string) =>
+  (
+    await db().query<{ count: number }>(
+      `SELECT count(*)::int AS count FROM pr_insights
+        WHERE workspace_id = $1 AND dispatched_at IS NOT NULL`,
       [workspaceId],
     )
   ).rows[0]!.count;
@@ -349,5 +373,139 @@ describe('the analyze request', () => {
 
     expect(outcome).toEqual({ status: 'queued' });
     expect(await jobCount(workspaceId)).toBe(1);
+  });
+});
+
+/**
+ * What the member sees between clicking and the queue moving (task 10.2).
+ *
+ * The bug this exists to keep fixed: the request wrote nothing to `pr_insights` — the claim is
+ * written later, by the job — so the re-render after a click found an unchanged row and correctly
+ * offered `AI Analyze` again. The click was invisible until dispatch, which on this deployment's
+ * drain cadence is tens of minutes later. The fix is not client-side optimism over a row that
+ * genuinely has not changed: it is reading the queued job, which is the record of the request.
+ */
+describe('a request is visible before it is dispatched', () => {
+  const listScope = (repositoryId: string) => ({
+    period: { start: BASE_TIME, end: at(48), label: 'two days' },
+    repositoryIds: [repositoryId],
+  });
+
+  const rowFor = async (workspaceId: string, repositoryId: string) => {
+    const [row] = await listPullRequests(
+      workspaceScope(db(), workspaceId),
+      listScope(repositoryId),
+      {},
+    );
+    return row!;
+  };
+
+  it('reads as acknowledged on the next render, before any job has run', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds, repositoryId } = await scenario();
+
+    const before = await rowFor(workspaceId, repositoryId);
+    expect(complexityDisplay(before, { canRequest: true })).toMatchObject({
+      kind: 'absent',
+      canAnalyze: true,
+    });
+
+    expect(
+      await requestInsight(db(), {
+        workspaceId,
+        pullRequestId: pullRequestIds[0]!,
+        requestedBy: memberId,
+      }),
+    ).toEqual({ status: 'queued' });
+
+    // Nothing has run: no worker has touched the job, and no claim exists to read.
+    expect(await claimCount(workspaceId)).toBe(0);
+
+    const after = await rowFor(workspaceId, repositoryId);
+    expect(after.insightRequested).toBe(true);
+    // The stored row is untouched, which is the point — the acknowledgement is not a fake result.
+    expect(after.insightStatus).toBeNull();
+    expect(after.complexityBand).toBeNull();
+    expect(complexityDisplay(after, { canRequest: true })).toMatchObject({
+      kind: 'pending',
+      stage: 'requested',
+      canAnalyze: false,
+    });
+
+    // And the owner's count of work owed moves with it, rather than lagging the queue.
+    expect((await insightState(db(), workspaceId)).pending).toBe(1);
+  });
+
+  it('still collapses a second request while the first is outstanding', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds, repositoryId } = await scenario();
+    const request = () =>
+      requestInsight(db(), {
+        workspaceId,
+        pullRequestId: pullRequestIds[0]!,
+        requestedBy: memberId,
+      });
+
+    await request();
+    expect(await request()).toEqual({ status: 'in_flight' });
+    expect(await jobCount(workspaceId)).toBe(1);
+
+    // One request, counted once: the acknowledgement is per pull request, not per click.
+    expect((await insightState(db(), workspaceId)).pending).toBe(1);
+    // And the control is not offered again, which is what invited the second click.
+    const row = await rowFor(workspaceId, repositoryId);
+    expect(complexityDisplay(row, { canRequest: true })).toMatchObject({ canAnalyze: false });
+  });
+
+  it('hands over to the claim without a gap when the run is dispatched', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds, repositoryId } = await scenario();
+    await requestInsight(db(), {
+      workspaceId,
+      pullRequestId: pullRequestIds[0]!,
+      requestedBy: memberId,
+    });
+
+    // The job runs: it claims the pull request and then leaves the queue. The row reports the same
+    // thing throughout, and only the stage changes — the two halves of the wait overlap because the
+    // claim is written inside the job, so neither hand-off can show *nothing has been asked*.
+    const [input] = await listEligible(db(), workspaceId);
+    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+    await db().query(
+      `UPDATE jobs SET state = 'succeeded' WHERE type = 'workspace.generate_insights'`,
+    );
+
+    const row = await rowFor(workspaceId, repositoryId);
+    expect(row.insightRequested).toBe(false);
+    expect(complexityDisplay(row, { canRequest: true })).toMatchObject({
+      kind: 'pending',
+      stage: 'dispatched',
+      canAnalyze: false,
+    });
+    expect((await insightState(db(), workspaceId)).pending).toBe(1);
+  });
+
+  it('gives the control back when the job is given up on', async () => {
+    configuredProvider();
+    const { workspaceId, memberId, pullRequestIds, repositoryId } = await scenario();
+    await requestInsight(db(), {
+      workspaceId,
+      pullRequestId: pullRequestIds[0]!,
+      requestedBy: memberId,
+    });
+
+    // A job that has exhausted its attempts owes nothing further. The acknowledgement lapses with
+    // it — no second expiry rule to keep in step with the claim's TTL, because there is no second
+    // record.
+    await db().query(
+      `UPDATE jobs SET state = 'failed' WHERE type = 'workspace.generate_insights'`,
+    );
+
+    const row = await rowFor(workspaceId, repositoryId);
+    expect(complexityDisplay(row, { canRequest: true })).toMatchObject({
+      kind: 'absent',
+      canAnalyze: true,
+    });
+    expect((await insightState(db(), workspaceId)).pending).toBe(0);
   });
 });

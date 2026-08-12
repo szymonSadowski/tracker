@@ -45,8 +45,12 @@ workspace or no provider is configured.
 #### Scenario: A viewer requests analysis
 
 - **WHEN** a viewer activates the analyze control on a pull request without an insight
-- **THEN** the entry reads as pending without the page waiting on a model
+- **THEN** the entry reads as pending on the next render, before any job has run, without the page
+  waiting on a model
+- **AND** it continues to read as pending once a run is dispatched for it, with no interval in which
+  it reads as though nothing had been asked
 - **AND** the insight appears on that entry once it has been generated
+- **AND** if the request is given up on before a run is dispatched, the entry offers the control again
 
 #### Scenario: A viewer requests analysis of a pull request already in flight
 

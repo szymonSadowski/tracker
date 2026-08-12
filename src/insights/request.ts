@@ -15,6 +15,7 @@ import { admit } from '../ai/ledger';
 import { aiDefaults } from '../config/env';
 import type { Database } from '../db/driver';
 import { enqueue } from '../jobs/queue';
+import { insightRequestKey } from '../jobs/requests';
 import {
   ESTIMATED_CENTS_PER_INSIGHT,
   INSIGHT_JOB_PRIORITY,
@@ -104,8 +105,9 @@ export async function requestInsight(
     type: 'workspace.generate_insights',
     payload: { pullRequestIds: [pullRequestId], requestedBy },
     // One pending job per pull request: a click while a job for the same row is queued adds
-    // nothing, which is the same collapse the claim gives once that job starts.
-    dedupeKey: `insights:${workspaceId}:${pullRequestId}`,
+    // nothing, which is the same collapse the claim gives once that job starts. The key is shared
+    // with the read model that reports the queued job as an acknowledgement (task 10.2).
+    dedupeKey: insightRequestKey(workspaceId, pullRequestId),
     priority: INSIGHT_JOB_PRIORITY,
   });
   return job ? { status: 'queued' } : { status: 'in_flight' };

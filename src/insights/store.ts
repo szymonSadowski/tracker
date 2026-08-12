@@ -17,6 +17,7 @@ import {
   RUN_TTL_MS,
 } from '../ai/claims';
 import { aiDefaults } from '../config/env';
+import { outstandingRequestIds } from '../jobs/requests';
 import {
   bandForScore,
   insightContentHash,
@@ -483,24 +484,39 @@ export async function insightState(db: Queryable, workspaceId: string): Promise<
     failed: number;
     corrected: number;
     truncated: number;
-    pending: number;
   }>(
-    // *Pending* counts runs actually in flight. It used to be every pull request without an
-    // insight, which was defensible under an automatic sweep and is simply false under a
-    // request-driven trigger: nothing is coming for a pull request nobody asked about (design D12).
-    //
-    // And "in flight" means a claim still within its TTL. Counting the stored status raw reported
-    // abandoned claims as work in progress, so an owner watching this number saw a queue that was
-    // not moving because it was not a queue.
     `SELECT count(*) FILTER (WHERE i.status = 'insighted')::int AS insighted,
             count(*) FILTER (WHERE i.status = 'failed')::int AS failed,
             count(*) FILTER (WHERE i.human_corrected)::int AS corrected,
-            count(*) FILTER (WHERE i.diff_truncated)::int AS truncated,
-            count(*) FILTER (WHERE ${observedStatus('i', '$2')} = 'pending')::int AS pending
+            count(*) FILTER (WHERE i.diff_truncated)::int AS truncated
        FROM pr_insights i WHERE i.workspace_id = $1`,
-    [workspaceId, reclaimBefore()],
+    [workspaceId],
   );
   const row = rows[0]!;
+
+  /**
+   * *Pending* counts the pull requests an answer is owed for. It used to be every pull request
+   * without an insight, which was defensible under an automatic sweep and is simply false under a
+   * request-driven trigger: nothing is coming for a pull request nobody asked about (design D12).
+   *
+   * Owed means either half of the wait, counted once: a claim still within its TTL, or a queued job
+   * naming the pull request (task 10.2). Counting only claims made an owner's number lag every
+   * request by however long the queue took to move — the same blindness the pull request list had,
+   * on the surface that exists to report progress. Counting the stored status raw, before that,
+   * reported abandoned claims as work in progress: a queue that was not moving because it was not
+   * a queue.
+   */
+  const { rows: outstanding } = await db.query<{ pending: number }>(
+    `SELECT count(*)::int AS pending FROM (
+       SELECT i.pull_request_id::text
+         FROM pr_insights i
+        WHERE i.workspace_id = $1 AND ${observedStatus('i', '$2')} = 'pending'
+        UNION
+       ${outstandingRequestIds('$1')}
+     ) owed`,
+    [workspaceId, reclaimBefore()],
+  );
+  const pending = outstanding[0]?.pending ?? 0;
   const provider = providerState('insights');
 
   let availability: InsightState['availability'];
@@ -516,7 +532,7 @@ export async function insightState(db: Queryable, workspaceId: string): Promise<
     failed: row.failed,
     corrected: row.corrected,
     truncated: row.truncated,
-    pending: row.pending,
+    pending,
     version: insightVersion(),
     pausedReason: settings.pausedReason,
     availability,

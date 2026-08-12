@@ -85,9 +85,20 @@ function ComplexityCell({
     </form>
   ) : null;
 
-  // *Pending* and *unavailable* are different claims: one says an insight is coming, the other
-  // says none is (spec: "An entry is awaiting its insight").
-  if (display.kind === 'pending') return <span className="muted">Pending</span>;
+  /**
+   * *Pending* and *unavailable* are different claims: one says an insight is coming, the other says
+   * none is (spec: "An entry is awaiting its insight").
+   *
+   * A request that has not reached a worker yet says *Queued* rather than *Pending* — it is the
+   * acknowledgement of the click, and it appears on the very next render because the queued job is
+   * what the row is read against. Saying *Pending* for it would claim a model has the change when
+   * the queue has only the request; the wait between the two is minutes, not milliseconds.
+   */
+  if (display.kind === 'pending') {
+    return (
+      <span className="muted">{display.stage === 'requested' ? 'Queued' : 'Pending'}</span>
+    );
+  }
 
   if (display.kind === 'absent') {
     /**

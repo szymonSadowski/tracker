@@ -198,7 +198,7 @@ metric and surface is unaffected.
 
 ```
   member clicks AI Analyze ──▶ server action ──▶ enqueue ──▶ return  (no model in the request path)
-                                                    │           row reads "pending"
+                                                    │           row reads "queued" at once
                                                     ▼
   workspace.generate_insights ──▶ the requested PRs, up to a chunk of 25
                                     ├── claim each (run id + dispatched_at, expiring)
@@ -265,6 +265,17 @@ pull request list read the stored status raw, so an abandoned claim read `Pendin
 UI. An expired claim now reads *absent* everywhere, on the list and in the owner's in-flight count,
 and absent-and-analyzable carries the `AI Analyze` control that restarts it. A delivered status is
 never rewritten by age.
+
+**Before the claim, the queue is the record of the request.** A click enqueues and returns; the
+claim is written later, by the job. Between the two — minutes, on a drain that runs on a cadence —
+`pr_insights` has nothing to say about a pull request somebody just asked about, and a read model
+that knows only about claims showed the row unchanged and offered the control again. So the list and
+the owner's count read the queued job too: a row is *Queued* while a `workspace.generate_insights`
+job names it, *Pending* once a run holds it, and the two overlap because the claim is written inside
+the job. No new column and no new status — a request is acknowledged exactly as long as a job owes
+an answer, so a job given up on after its final attempt takes the acknowledgement with it and the
+control comes back. The predicate lives in `src/jobs/requests.ts` beside the dedupe key that makes a
+second click free, for the same reason the claim window lives in one module.
 
 An insight is a glance, not a review. The instruction block forbids correctness, quality, security,
 and risk claims, line references, and suggestions; the output schema has no field such a claim
