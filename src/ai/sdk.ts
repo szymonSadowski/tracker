@@ -99,6 +99,12 @@ function needsSchemaInPrompt(provider: AiProviderName): boolean {
 }
 
 export class SdkProvider implements AiProvider {
+  /**
+   * Every identity through this adapter answers inside the call, so a claim it sets cannot outlive
+   * the drain pass that made it (design D14).
+   */
+  readonly dispatch = 'sync' as const;
+
   private readonly bounds: AiTransportBounds;
 
   constructor(
@@ -209,7 +215,9 @@ export class SdkProvider implements AiProvider {
  * Reported where the provider reports it, absent otherwise — which the ledger reads as "fall back
  * to the estimate" rather than as free (design D11).
  */
-function usageOf(usage: { inputTokens?: number; outputTokens?: number } | undefined): AiUsage | undefined {
+function usageOf(
+  usage: { inputTokens?: number; outputTokens?: number } | undefined,
+): AiUsage | undefined {
   if (!usage) return undefined;
   if (usage.inputTokens === undefined && usage.outputTokens === undefined) return undefined;
   return { inputTokens: usage.inputTokens ?? 0, outputTokens: usage.outputTokens ?? 0 };

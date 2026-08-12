@@ -39,7 +39,7 @@ import { contentHash, type ClassificationInput } from '../../src/classification/
 import { pullRequestContent } from '../../src/classification/prompt';
 import { interpretResult } from '../../src/ai/result';
 import { resolveProvider } from '../../src/ai/resolve';
-import { RUN_TTL_MS } from '../../src/ai/claims';
+import { BATCH_RUN_TTL_MS } from '../../src/ai/claims';
 import { countJobs } from '../../src/jobs/queue';
 import { handlers } from '../../src/jobs/handlers';
 import type { AiOutcome, AiProvider, AiRequest, AiTask } from '../../src/ai/provider';
@@ -55,6 +55,7 @@ const db = databaseFixture();
 class FakeProvider implements AiProvider {
   readonly name = 'fake';
   readonly model = 'fake-model';
+  readonly dispatch = 'batch' as const;
   submitted: AiRequest[][] = [];
   batches = 0;
   endedAfter = 0;
@@ -82,11 +83,16 @@ class FakeProvider implements AiProvider {
 class FakeSyncProvider implements AiProvider {
   readonly name = 'fake-sync';
   readonly model = 'fake-model';
+  readonly dispatch = 'sync' as const;
   seen: AiRequest[] = [];
 
   constructor(private readonly answers: (customId: string) => AiOutcome) {}
 
-  async run(_task: AiTask, requests: readonly AiRequest[], onItem: (o: AiOutcome) => Promise<void>) {
+  async run(
+    _task: AiTask,
+    requests: readonly AiRequest[],
+    onItem: (o: AiOutcome) => Promise<void>,
+  ) {
     for (const request of requests) {
       this.seen.push(request);
       await onItem(this.answers(request.customId));
@@ -95,7 +101,8 @@ class FakeSyncProvider implements AiProvider {
   }
 }
 
-const classifiedAs = (workType: string, confidence = 0.9) =>
+const classifiedAs =
+  (workType: string, confidence = 0.9) =>
   (customId: string): AiOutcome => ({
     customId,
     status: 'ok',
@@ -220,14 +227,15 @@ describe('failure and absence', () => {
     const broken: AiProvider = {
       name: 'broken',
       model: 'fake-model',
+      dispatch: 'batch',
       run: async () => {
         throw new Error('provider unreachable');
       },
     };
 
-    await expect(
-      startClassificationBatch(db(), workspaceId, { provider: broken }),
-    ).rejects.toThrow('provider unreachable');
+    await expect(startClassificationBatch(db(), workspaceId, { provider: broken })).rejects.toThrow(
+      'provider unreachable',
+    );
 
     expect(await listEligible(db(), workspaceId)).toHaveLength(1);
     const { rows } = await db().query('SELECT * FROM pr_classifications');
@@ -287,9 +295,9 @@ describe('classification on a provider with no batch mechanism', () => {
     expect(outcome.classified).toBe(1);
     // Nothing is outstanding: a sync run has written everything by the time it returns.
     expect(outcome.batchId).toBeNull();
-    expect(
-      await countJobs(db(), { workspaceId, type: 'workspace.collect_classifications' }),
-    ).toBe(0);
+    expect(await countJobs(db(), { workspaceId, type: 'workspace.collect_classifications' })).toBe(
+      0,
+    );
 
     const { rows } = await db().query<{ status: string; work_type: string; confidence: number }>(
       'SELECT status, work_type, confidence FROM pr_classifications',
@@ -353,7 +361,10 @@ describe('scheduling', () => {
     await schedule(workspace.id);
 
     expect(
-      await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.classify_pull_requests' }),
+      await countJobs(db(), {
+        workspaceId: workspace.id,
+        type: 'workspace.classify_pull_requests',
+      }),
     ).toBe(0);
     expect(
       await countJobs(db(), { workspaceId: workspace.id, type: 'workspace.generate_insights' }),
@@ -365,9 +376,9 @@ describe('scheduling', () => {
 
     await schedule(workspaceId);
 
-    expect(
-      await countJobs(db(), { workspaceId, type: 'workspace.classify_pull_requests' }),
-    ).toBe(1);
+    expect(await countJobs(db(), { workspaceId, type: 'workspace.classify_pull_requests' })).toBe(
+      1,
+    );
     const { rows } = await db().query<{ priority: number }>(
       "SELECT priority FROM jobs WHERE type = 'workspace.classify_pull_requests'",
     );
@@ -383,9 +394,9 @@ describe('scheduling', () => {
     await schedule(workspaceId);
     await schedule(workspaceId);
 
-    expect(
-      await countJobs(db(), { workspaceId, type: 'workspace.classify_pull_requests' }),
-    ).toBe(1);
+    expect(await countJobs(db(), { workspaceId, type: 'workspace.classify_pull_requests' })).toBe(
+      1,
+    );
   });
 
   /**
@@ -402,9 +413,9 @@ describe('scheduling', () => {
     await schedule(workspaceId);
 
     expect(await countJobs(db(), { workspaceId, type: 'workspace.generate_insights' })).toBe(0);
-    expect(
-      await countJobs(db(), { workspaceId, type: 'workspace.classify_pull_requests' }),
-    ).toBe(1);
+    expect(await countJobs(db(), { workspaceId, type: 'workspace.classify_pull_requests' })).toBe(
+      1,
+    );
   });
 });
 
@@ -649,10 +660,9 @@ describe('a run in flight', () => {
     await startClassificationBatch(db(), workspaceId, { provider });
 
     // A batch that never returns must not strand its pull requests permanently.
-    await db().query(
-      `UPDATE pr_classifications SET dispatched_at = $1 WHERE status = 'pending'`,
-      [new Date(Date.now() - RUN_TTL_MS - 60_000)],
-    );
+    await db().query(`UPDATE pr_classifications SET dispatched_at = $1 WHERE status = 'pending'`, [
+      new Date(Date.now() - BATCH_RUN_TTL_MS - 60_000),
+    ]);
 
     expect(await listEligible(db(), workspaceId)).toHaveLength(1);
   });
@@ -663,6 +673,7 @@ describe('a run in flight', () => {
     const broken: AiProvider = {
       name: 'broken',
       model: 'fake-model',
+      dispatch: 'batch',
       run: async () => {
         throw new Error('provider unreachable');
       },

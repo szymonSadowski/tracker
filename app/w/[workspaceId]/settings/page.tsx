@@ -11,18 +11,13 @@ import { insightState, loadInsightSettings } from '@/insights/store';
 import { HistorySyncControl } from './history-sync';
 import { SyncNowButton } from './sync-now';
 import { toggleClassificationAction, toggleInsightsAction } from './actions';
-
 /**
- * Why an AI feature is producing nothing. Four different causes, three of which an owner can act
- * on, kept apart rather than collapsed into "unavailable" (spec: work-classification MODIFIED).
+ * One description per state, shared with the pull request list and the complexity chart (design
+ * D13). This page used to word the union itself, and said *"Configured and on, but the provider is
+ * not responding"* — a provider fault nothing anywhere establishes, contradicting the list on the
+ * same screen.
  */
-const AVAILABILITY_COPY: Record<string, string> = {
-  off: 'Turned off for this workspace',
-  unconfigured: 'No model provider is configured for this deployment',
-  misconfigured: 'The model provider is configured incorrectly',
-  unavailable: 'Configured and on, but the provider is not responding',
-  running: 'On',
-};
+import { availabilityDescription } from '@/surfaces/ai-availability';
 
 /**
  * An on/off control for one AI feature.
@@ -224,9 +219,10 @@ export default async function SettingsPage({
 
         <h3>Classification</h3>
         <p className="muted">
-          {AVAILABILITY_COPY[classification.availability]} · revision {classification.version} ·{' '}
-          {classification.classified} classified, {classification.pending} pending,{' '}
-          {classification.failed} failed, {classification.corrected} corrected by hand
+          {availabilityDescription(classification.availability, 'classification')} · revision{' '}
+          {classification.version} · {classification.classified} classified,{' '}
+          {classification.pending} pending, {classification.failed} failed,{' '}
+          {classification.corrected} corrected by hand
           {classification.pausedReason ? ` · ${classification.pausedReason}` : ''}
         </p>
         <p className="muted">
@@ -246,8 +242,8 @@ export default async function SettingsPage({
 
         <h3>Insights</h3>
         <p className="muted">
-          {AVAILABILITY_COPY[insights.availability]} · revision {insights.version} ·{' '}
-          {insights.insighted} with an insight, {insights.pending} in flight, {insights.failed}{' '}
+          {availabilityDescription(insights.availability, 'insights')} · revision {insights.version}{' '}
+          · {insights.insighted} with an insight, {insights.pending} in flight, {insights.failed}{' '}
           failed, {insights.corrected} corrected by hand, {insights.truncated} formed from a partial
           view
           {insights.pausedReason ? ` · ${insights.pausedReason}` : ''}

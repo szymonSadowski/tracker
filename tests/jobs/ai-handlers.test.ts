@@ -35,11 +35,16 @@ const db = databaseFixture();
 class FakeProvider implements AiProvider {
   readonly name = 'fake';
   readonly model = 'fake-model';
+  readonly dispatch = 'sync' as const;
   seen: AiRequest[] = [];
 
   constructor(private readonly answer: (customId: string) => AiOutcome) {}
 
-  async run(_task: AiTask, requests: readonly AiRequest[], onItem: (o: AiOutcome) => Promise<void>) {
+  async run(
+    _task: AiTask,
+    requests: readonly AiRequest[],
+    onItem: (o: AiOutcome) => Promise<void>,
+  ) {
     for (const request of requests) {
       this.seen.push(request);
       await onItem(this.answer(request.customId));
@@ -48,11 +53,13 @@ class FakeProvider implements AiProvider {
   }
 }
 
-const scored = (score: number) => (customId: string): AiOutcome => ({
-  customId,
-  status: 'ok',
-  value: { complexity: score, description: 'a small fix', rationale: 'because' },
-});
+const scored =
+  (score: number) =>
+  (customId: string): AiOutcome => ({
+    customId,
+    status: 'ok',
+    value: { complexity: score, description: 'a small fix', rationale: 'because' },
+  });
 
 /** A GitHub context that answers with one file and never touches the network. */
 function fakeGitHub() {

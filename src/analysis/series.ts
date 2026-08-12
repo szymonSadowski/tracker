@@ -585,6 +585,104 @@ export async function complexitySeries(
   return [...buckets.values()].sort((a, b) => a.start.getTime() - b.start.getTime());
 }
 
+export interface ComplexityTrendBucket {
+  start: Date;
+  end: Date;
+  label: string;
+  /**
+   * Mean complexity score of the bucket's analyzed merged pull requests, or null when none were
+   * analyzed. Null rather than zero: a bucket nobody asked about is a gap in the line, and a zero
+   * would draw as the easiest work the scale can express (design D16).
+   */
+  meanScore: number | null;
+  /** Merged pull requests the mean was computed over. Travels with the point, never optional. */
+  analyzed: number;
+  /** Merged pull requests in the bucket with no insight. */
+  withoutInsight: number;
+}
+
+/**
+ * Complexity as a trend over time (spec: analytics-dashboard "Complexity is presented as a trend
+ * over time", design D16).
+ *
+ * The distribution beside it answers *what mix of work was this*; this answers *is the work getting
+ * harder*, which a stacked share chart can only be read into by comparing three bands against each
+ * other by eye.
+ *
+ * Two rules, both inherited from `complexitySeries` and both about the denominator. Insights are
+ * generated on request (design D12), so the analyzed set is one somebody chose — a mean over it is
+ * a mean over a sample nobody drew randomly. So the count it was computed over travels with every
+ * bucket, and a bucket with nothing analyzed has no mean at all.
+ *
+ * The join is a `LEFT JOIN` producing NULL, as every insight-reading query is: with `pr_insights`
+ * empty or absent, every bucket simply reports `meanScore: null` and the deterministic columns are
+ * untouched (design D5).
+ */
+export async function complexityTrendSeries(
+  scope: WorkspaceScope,
+  filter: MetricScope,
+  options: SeriesOptions,
+): Promise<ComplexityTrendBucket[]> {
+  const settings = options.settings ?? DEFAULT_METRIC_SETTINGS;
+  const { trunc, step } = GRANULARITY_SQL[options.granularity];
+  const merged = buildPredicate(filter, { merged: true });
+
+  const params = [...merged.params];
+  const push = (value: unknown): string => {
+    params.push(value);
+    return `$${params.length}`;
+  };
+  const tz = push(settings.timeZone);
+  const rangeStart = push(filter.period.start);
+  const rangeEnd = push(filter.period.end);
+
+  const { rows } = await scope.query<{
+    bucket_start: Date;
+    bucket_end: Date;
+    total: number;
+    analyzed: number;
+    mean_score: string | number | null;
+  }>(
+    `WITH buckets AS (
+       SELECT gs AS bucket_local,
+              gs AT TIME ZONE ${tz} AS bucket_start,
+              (gs + ${step}) AT TIME ZONE ${tz} AS bucket_end
+         FROM generate_series(
+                date_trunc('${trunc}', ${rangeStart}::timestamptz AT TIME ZONE ${tz}),
+                date_trunc('${trunc}', ${rangeEnd}::timestamptz AT TIME ZONE ${tz}),
+                ${step}) gs
+        WHERE gs AT TIME ZONE ${tz} < ${rangeEnd}::timestamptz
+     ),
+     rows AS (
+       SELECT date_trunc('${trunc}', a.merged_at AT TIME ZONE ${tz}) AS bucket_local,
+              CASE WHEN i.status = 'insighted' THEN i.complexity_score END AS score
+         FROM pr_analysis a
+         LEFT JOIN pr_insights i
+           ON i.workspace_id = a.workspace_id AND i.pull_request_id = a.pull_request_id
+        WHERE ${merged.sql}
+     )
+     SELECT b.bucket_start, b.bucket_end,
+            count(r.bucket_local)::int AS total,
+            count(r.score)::int AS analyzed,
+            avg(r.score) AS mean_score
+       FROM buckets b LEFT JOIN rows r ON r.bucket_local = b.bucket_local
+      GROUP BY b.bucket_start, b.bucket_end
+      ORDER BY b.bucket_start`,
+    params,
+  );
+
+  return rows.map((row) => ({
+    start: row.bucket_start,
+    end: row.bucket_end,
+    label: bucketLabel(row.bucket_start, options.granularity, settings.timeZone),
+    // `avg` over no rows is NULL, which is the answer: nothing analyzed, no mean. Rounded to one
+    // decimal — a 1–5 ordinal over a handful of pull requests does not support more.
+    meanScore: row.mean_score === null ? null : Math.round(Number(row.mean_score) * 10) / 10,
+    analyzed: row.analyzed,
+    withoutInsight: Math.max(0, row.total - row.analyzed),
+  }));
+}
+
 export interface HistogramBin {
   label: string;
   /** Half-open, in the metric's own unit: `lower <= value < upper`. Null upper is unbounded. */

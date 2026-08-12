@@ -22,11 +22,12 @@ import {
 } from '../helpers/factories';
 import { workspaceScope } from '../../src/db/scope';
 import { analyzePullRequest } from '../../src/analysis/service';
-import { complexitySeries } from '../../src/analysis/series';
+import { complexitySeries, complexityTrendSeries } from '../../src/analysis/series';
 import { listPullRequests } from '../../src/analysis/aggregate';
-import { ComplexityView } from '../../src/ui/metric-charts';
+import { ComplexityTrendChart, ComplexityView } from '../../src/ui/metric-charts';
+import { ComplexityCell, InsightCell } from '../../src/ui/insight-cells';
 import { UNAVAILABLE } from '../../src/ui/format';
-import type { ComplexityBucket } from '../../src/analysis/series';
+import type { ComplexityBucket, ComplexityTrendBucket } from '../../src/analysis/series';
 import {
   claimInsights,
   insightState,
@@ -96,7 +97,19 @@ const LIST_ROW: PullRequestListItem = {
 
 const db = databaseFixture();
 
-function complexityBucket(overrides: Partial<ComplexityBucket> & { label: string }): ComplexityBucket {
+/** A trend bucket's fixed fields; every test varies only the mean and its denominator. */
+const TREND_BUCKET: ComplexityTrendBucket = {
+  start: new Date('2026-05-01T00:00:00Z'),
+  end: new Date('2026-05-02T00:00:00Z'),
+  label: '1 May',
+  meanScore: null,
+  analyzed: 0,
+  withoutInsight: 0,
+};
+
+function complexityBucket(
+  overrides: Partial<ComplexityBucket> & { label: string },
+): ComplexityBucket {
   return {
     start: new Date('2026-05-01T00:00:00Z'),
     end: new Date('2026-05-02T00:00:00Z'),
@@ -241,7 +254,7 @@ describe('the pull request list row', () => {
     expect(before!.insightStatus).toBeNull();
 
     const [input] = await listEligible(db(), workspaceId);
-    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+    await claimInsights(db(), workspaceId, 'run-1', [input!], 'batch');
 
     const [after] = await listPullRequests(workspaceScope(db(), workspaceId), scope, {});
     expect(after!.insightStatus).toBe('pending');
@@ -264,7 +277,7 @@ describe('the pull request list row', () => {
     };
 
     const [input] = await listEligible(db(), workspaceId);
-    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+    await claimInsights(db(), workspaceId, 'run-1', [input!], 'batch');
 
     // Still within the run TTL: the run may yet deliver, and nothing should be asked twice.
     const [held] = await listPullRequests(workspaceScope(db(), workspaceId), scope, {});
@@ -275,7 +288,7 @@ describe('the pull request list row', () => {
     });
 
     await db().query('UPDATE pr_insights SET dispatched_at = $1', [
-      new Date(Date.now() - INSIGHT_RUN_TTL_MS - 60_000),
+      new Date(Date.now() - INSIGHT_RUN_TTL_MS.batch - 60_000),
     ]);
 
     // Past it: the same rule eligibility applies, applied here. The row reports that nothing has
@@ -300,11 +313,11 @@ describe('the pull request list row', () => {
     };
 
     const [input] = await listEligible(db(), workspaceId);
-    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+    await claimInsights(db(), workspaceId, 'run-1', [input!], 'batch');
     await db().query(
       `UPDATE pr_insights SET status = 'failed', failure_reason = 'provider said no',
               dispatched_at = $1`,
-      [new Date(Date.now() - INSIGHT_RUN_TTL_MS - 60_000)],
+      [new Date(Date.now() - INSIGHT_RUN_TTL_MS.batch - 60_000)],
     );
 
     // Age expires a claim, not an answer. A failure that old is still a failure.
@@ -319,11 +332,11 @@ describe('the pull request list row', () => {
     await seedPr(workspaceId, repositoryId, author.id);
 
     const [input] = await listEligible(db(), workspaceId);
-    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+    await claimInsights(db(), workspaceId, 'run-1', [input!], 'batch');
     expect((await insightState(db(), workspaceId)).pending).toBe(1);
 
     await db().query('UPDATE pr_insights SET dispatched_at = $1', [
-      new Date(Date.now() - INSIGHT_RUN_TTL_MS - 60_000),
+      new Date(Date.now() - INSIGHT_RUN_TTL_MS.batch - 60_000),
     ]);
     expect((await insightState(db(), workspaceId)).pending).toBe(0);
   });
@@ -464,7 +477,8 @@ describe('the band filter', () => {
 describe('the distribution', () => {
   it('computes over the insighted subset and reports how many have none', async () => {
     const { workspaceId, repositoryId, author } = await scenario();
-    for (const title of ['a', 'b', 'c', 'd']) await seedPr(workspaceId, repositoryId, author.id, title);
+    for (const title of ['a', 'b', 'c', 'd'])
+      await seedPr(workspaceId, repositoryId, author.id, title);
     const eligible = await listEligible(db(), workspaceId);
     for (const [index, input] of eligible.slice(0, 3).entries()) {
       await recordInsight(db(), workspaceId, input, {
@@ -550,16 +564,16 @@ describe('the distribution chart', () => {
     const off = renderToStaticMarkup(
       ComplexityView({ buckets, availability: 'off', settingsHref: '/w/x/settings' }),
     );
-    expect(off).toContain('Insights are off for this workspace');
-    expect(off).toContain('Every other metric on this page is unaffected');
+    expect(off).toContain('Insights are turned off for this workspace');
+    expect(off).toContain('every other metric on this page is unaffected');
     expect(off).toContain('/w/x/settings');
 
     const unconfigured = renderToStaticMarkup(
       ComplexityView({ buckets, availability: 'unconfigured' }),
     );
-    expect(unconfigured).toContain('No model provider is configured');
+    expect(unconfigured).toContain('names no model provider');
     // Distinct from off, and offering no settings link, because settings cannot fix it.
-    expect(unconfigured).not.toContain('Insights are off');
+    expect(unconfigured).not.toContain('turned off');
 
     const unavailable = renderToStaticMarkup(
       ComplexityView({ buckets, availability: 'unavailable' }),
@@ -568,6 +582,14 @@ describe('the distribution chart', () => {
     // reason each attempt failed is stored per row, and that is where it is read.
     expect(unavailable).toContain('Every analysis attempted so far has failed');
     expect(unavailable).not.toContain('not responding');
+
+    // Failures with work still in flight is a different state, and says so rather than declaring
+    // the feature broken over a run that has not finished (design D13).
+    const outstanding = renderToStaticMarkup(
+      ComplexityView({ buckets, availability: 'outstanding' }),
+    );
+    expect(outstanding).toContain('still outstanding');
+    expect(outstanding).not.toContain('Every analysis attempted so far has failed');
   });
 
   it('renders an absent bucket as unavailable rather than as zero', () => {
@@ -625,9 +647,187 @@ describe('the disclosure at the enable control', () => {
     // no numeric field an owner has to reason about.
     expect(page).toMatch(/notice-warn[\s\S]*FeatureToggle[\s\S]*AI Insights/);
     expect(page).not.toMatch(/type="number"/);
-    // And the distinction the spec asks for is on the page for both features.
-    expect(page).toContain('AVAILABILITY_COPY');
-    expect(page).toContain('No model provider is configured for this deployment');
-    expect(page).toContain('Turned off for this workspace');
+    // And the distinction the spec asks for is on the page for both features — through the one
+    // description shared with the pull request list and the complexity chart, rather than a
+    // fourth wording of the same union (design D13, spec: "The same state is described identically
+    // wherever it appears").
+    expect(page).toContain(
+      "availabilityDescription(classification.availability, 'classification')",
+    );
+    expect(page).toContain("availabilityDescription(insights.availability, 'insights')");
+    expect(page).not.toContain('AVAILABILITY_COPY');
+  });
+});
+
+/**
+ * The description reads on the row (design D15, spec: analytics-dashboard "The pull request list
+ * presents complexity at a glance").
+ *
+ * It used to be a 22rem line ending in an ellipsis inside the complexity cell, so a sentence could
+ * only be read by expanding the row it was already on. These render the cells themselves rather
+ * than matching the page source, which is what task 9.8 left open: the rule is what the markup
+ * does, not what the JSX looks like.
+ */
+describe('the complexity and insights columns', () => {
+  const LONG =
+    'Replaces the hand-rolled OpenAI-compatible fetch adapter with the AI SDK, so every ' +
+    'synchronous provider identity answers through one transport with one retry policy.';
+
+  const insight = (overrides: Partial<PullRequestListItem> = {}): PullRequestListItem => ({
+    ...LIST_ROW,
+    complexityScore: 4,
+    complexityBand: 'high',
+    description: LONG,
+    scoreRationale: 'Touches an invariant several call sites depend on.',
+    ...overrides,
+  });
+
+  it('shows the description in full, without an expansion to open', () => {
+    const display = complexityDisplay(insight(), { canRequest: true });
+    const markup = renderToStaticMarkup(InsightCell({ display }));
+
+    expect(markup).toContain(LONG);
+    // No disclosure of its own, and nothing that hides the tail of the sentence.
+    expect(markup).not.toContain('<details');
+    expect(markup).not.toContain('complexity-line');
+  });
+
+  it('keeps the band in one column and the description in the other', () => {
+    const display = complexityDisplay(insight(), { canRequest: true });
+    const complexity = renderToStaticMarkup(ComplexityCell({ display, pullRequestId: 'pr-1' }));
+    const description = renderToStaticMarkup(InsightCell({ display }));
+
+    // The band, its score, and the expansion that qualifies them stay together.
+    expect(complexity).toContain('band-high');
+    expect(complexity).toContain('4 of 5');
+    expect(complexity).toContain('Touches an invariant');
+    // And the sentence is not repeated into the cell it left.
+    expect(complexity).not.toContain(LONG);
+    expect(description).not.toContain('band-high');
+  });
+
+  it('still tells the three non-insight states apart now the cell holds less', () => {
+    const queued = complexityDisplay({ ...LIST_ROW, insightRequested: true }, { canRequest: true });
+    const dispatched = complexityDisplay(
+      { ...LIST_ROW, insightStatus: 'pending', insightInFlight: true },
+      { canRequest: true },
+    );
+    const absent = complexityDisplay(LIST_ROW, { canRequest: true });
+
+    // A click is acknowledged before a run exists; a run holding the change says so differently.
+    expect(renderToStaticMarkup(ComplexityCell({ display: queued, pullRequestId: 'p' }))).toContain(
+      'Queued',
+    );
+    expect(renderToStaticMarkup(InsightCell({ display: queued }))).toContain('Queued');
+    expect(
+      renderToStaticMarkup(ComplexityCell({ display: dispatched, pullRequestId: 'p' })),
+    ).toContain('Pending');
+    expect(renderToStaticMarkup(InsightCell({ display: dispatched }))).toContain('Pending');
+
+    // Absent and analyzable is the control alone — the control *is* the state — and the
+    // description column says plainly that there is none.
+    const control = renderToStaticMarkup(
+      ComplexityCell({ display: absent, pullRequestId: 'p', analyzeAction: () => {} }),
+    );
+    expect(control).toContain('AI Analyze');
+    expect(control).not.toContain(UNAVAILABLE);
+    expect(renderToStaticMarkup(InsightCell({ display: absent }))).toContain(UNAVAILABLE);
+
+    // With no control to offer, the cell is the plain unavailable text rather than an empty one.
+    expect(
+      renderToStaticMarkup(
+        ComplexityCell({
+          display: complexityDisplay(LIST_ROW, { canRequest: false }),
+          pullRequestId: 'p',
+        }),
+      ),
+    ).toContain(UNAVAILABLE);
+  });
+});
+
+/**
+ * Complexity over time (design D16, spec: analytics-dashboard "Complexity is presented as a trend
+ * over time").
+ *
+ * The case worth guarding is the gap. A bucket nobody analyzed has no mean, and reporting it as
+ * zero draws the line to the bottom of the scale — which reads as a week of easy work rather than
+ * as a week nobody asked about.
+ */
+describe('the complexity trend', () => {
+  it('computes the mean over the analyzed pull requests and reports the denominator', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    for (const title of ['a', 'b', 'c', 'd']) {
+      await seedPr(workspaceId, repositoryId, author.id, title);
+    }
+    const eligible = await listEligible(db(), workspaceId);
+    for (const [index, input] of eligible.slice(0, 3).entries()) {
+      await recordInsight(db(), workspaceId, input, {
+        status: 'insighted',
+        score: [2, 3, 5][index]!,
+        description: 'x',
+        rationale: 'y',
+        diffTruncated: false,
+      });
+    }
+
+    const [bucket] = await complexityTrendSeries(
+      workspaceScope(db(), workspaceId),
+      { period: { start: BASE_TIME, end: at(24), label: 'a day' }, repositoryIds: [repositoryId] },
+      { granularity: 'day' },
+    );
+
+    // (2 + 3 + 5) / 3, by hand, over three of the bucket's four merges.
+    expect(bucket!.meanScore).toBe(3.3);
+    expect(bucket!.analyzed).toBe(3);
+    expect(bucket!.withoutInsight).toBe(1);
+  });
+
+  it('has no mean for a bucket with nothing analyzed', async () => {
+    const { workspaceId, repositoryId, author } = await scenario();
+    await seedPr(workspaceId, repositoryId, author.id);
+
+    const [bucket] = await complexityTrendSeries(
+      workspaceScope(db(), workspaceId),
+      { period: { start: BASE_TIME, end: at(24), label: 'a day' }, repositoryIds: [repositoryId] },
+      { granularity: 'day' },
+    );
+
+    // Absent, never zero: the two are different claims about the same week.
+    expect(bucket!.meanScore).toBeNull();
+    expect(bucket!.analyzed).toBe(0);
+    expect(bucket!.withoutInsight).toBe(1);
+  });
+
+  it('draws an unanalyzed bucket as a gap rather than a fall to zero', () => {
+    const markup = renderToStaticMarkup(
+      ComplexityTrendChart({
+        availability: 'running',
+        buckets: [
+          { ...TREND_BUCKET, label: '1 May', meanScore: 4, analyzed: 2, withoutInsight: 4 },
+          { ...TREND_BUCKET, label: '2 May', meanScore: null, analyzed: 0, withoutInsight: 3 },
+          { ...TREND_BUCKET, label: '3 May', meanScore: 2, analyzed: 1, withoutInsight: 0 },
+        ],
+      }),
+    );
+
+    // The line breaks at the empty bucket: two separate paths, not one dipping through the axis.
+    const paths = markup.match(/<path/g) ?? [];
+    expect(paths.length).toBeGreaterThanOrEqual(2);
+    expect(markup).not.toMatch(/>0\.0</);
+    expect(markup).toContain(UNAVAILABLE);
+    // And the denominator travels with it, in aggregate and per bucket.
+    expect(markup).toContain('3 of 10 merged pull request(s) in this period analyzed');
+    expect(markup).toContain('Analyzed per bucket');
+  });
+
+  it('is rendered on the team view and the personal view alike', async () => {
+    const { readFileSync } = await import('node:fs');
+    for (const page of ['app/w/[workspaceId]/page.tsx', 'app/w/[workspaceId]/me/page.tsx']) {
+      const source = readFileSync(page, 'utf8');
+      expect(source).toContain('ComplexityTrendChart');
+      expect(source).toContain('complexityTrendSeries');
+    }
+    // And the distribution stays where it was rather than moving (design D16).
+    expect(readFileSync('app/w/[workspaceId]/page.tsx', 'utf8')).toContain('ComplexityView');
   });
 });

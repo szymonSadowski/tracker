@@ -42,6 +42,7 @@ import {
   ThroughputChart,
   WorkMixView,
   ComplexityView,
+  ComplexityTrendChart,
 } from '@/ui/metric-charts';
 import {
   contributorThroughputSeries,
@@ -50,6 +51,7 @@ import {
   metricSeries,
   workMixSeries,
   complexitySeries,
+  complexityTrendSeries,
 } from '@/analysis/series';
 import { loadBenchmarkThresholds } from '@/analysis/benchmarks';
 import { teamComparison, thresholdFor, tierFor } from '@/surfaces/comparison';
@@ -209,6 +211,7 @@ export default async function TeamViewPage({
     workMix,
     authorThroughput,
     complexity,
+    complexityTrend,
     mergeEvents,
   ] = await Promise.all([
     metricSeries(scope, filter, {
@@ -239,6 +242,9 @@ export default async function TeamViewPage({
     }),
     insights.availability === 'running'
       ? complexitySeries(scope, filter, { granularity, settings })
+      : Promise.resolve([]),
+    insights.availability === 'running'
+      ? complexityTrendSeries(scope, filter, { granularity, settings })
       : Promise.resolve([]),
     // The same team scope as the bucketed per-author chart, at per-pull-request resolution. Both
     // charts then draw from one selection, so they cannot describe different people. That
@@ -436,12 +442,22 @@ export default async function TeamViewPage({
         />
       </Section>
 
+      {/*
+        Two charts, not one. The distribution answers what mix of work the period contained and
+        stays exactly where it was; the trend answers whether the work is getting harder, which the
+        stacked shares can only be read into by comparing bands by eye (design D16).
+      */}
       <Section title="Complexity">
         <ComplexityView
           buckets={complexity}
           availability={insights.availability}
           drillThrough={drillThrough}
           settingsHref={isOwner ? `/w/${workspaceId}/settings` : undefined}
+        />
+        <ComplexityTrendChart
+          buckets={complexityTrend}
+          availability={insights.availability}
+          drillThrough={drillThrough}
         />
       </Section>
 

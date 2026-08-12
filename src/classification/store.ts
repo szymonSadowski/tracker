@@ -9,6 +9,7 @@
 import type { Queryable } from '../db/driver';
 import { providerState, type ProviderState } from '../ai/config';
 import { reclaimBefore, unclaimedClause } from '../ai/claims';
+import { deriveAvailability, type AiAvailability } from '../surfaces/ai-availability';
 import {
   contentHash,
   classificationVersion,
@@ -130,6 +131,7 @@ export async function listEligible(
 ): Promise<ClassificationInput[]> {
   const requested = options.pullRequestIds ? [...options.pullRequestIds] : null;
   if (requested !== null && requested.length === 0) return [];
+  const horizons = reclaimBefore(options.now);
 
   const { rows } = await db.query<{
     id: string;
@@ -160,7 +162,8 @@ export async function listEligible(
         AND ($2::uuid IS NULL OR pr.repository_id = $2)
         AND ($4::uuid[] IS NULL OR pr.id = ANY($4::uuid[]))
         AND COALESCE(k.human_corrected, false) = false
-        AND (${unclaimedClause('k', '$5')} OR ($6::text IS NOT NULL AND k.run_id = $6))
+        AND (${unclaimedClause('k', { sync: '$5', batch: '$6' })}
+             OR ($7::text IS NOT NULL AND k.run_id = $7))
       ORDER BY COALESCE(pr.merged_at, pr.opened_at) DESC
       LIMIT $3`,
     [
@@ -168,7 +171,8 @@ export async function listEligible(
       options.repositoryId ?? null,
       options.limit ?? 100,
       requested,
-      reclaimBefore(options.now),
+      horizons.sync,
+      horizons.batch,
       options.includeClaimedBy ?? null,
     ],
   );
@@ -194,9 +198,7 @@ export async function listEligible(
     }))
     .filter(
       ({ input, storedHash, storedVersion, reclaimed }) =>
-        reclaimed ||
-        storedVersion !== classificationVersion() ||
-        storedHash !== contentHash(input),
+        reclaimed || storedVersion !== classificationVersion() || storedHash !== contentHash(input),
     )
     .map(({ input }) => input);
 }
@@ -361,12 +363,12 @@ export interface ClassificationState {
   version: string;
   pausedReason: string | null;
   /**
-   * Three different things an owner needs told apart (spec: work-classification MODIFIED):
-   * `off` — the workspace turned it off; `unconfigured` — the deployment names no provider;
-   * `misconfigured` — it names one that cannot work; `unavailable` — configured, enabled, and
-   * failing; `running` — working.
+   * The states an owner needs told apart (spec: work-classification MODIFIED). Derived by
+   * `deriveAvailability`, which insights uses too: the two features report side by side in
+   * settings, so a correction to one that left the other alone would put them in contradiction on
+   * the same page (design D13).
    */
-  availability: 'off' | 'unconfigured' | 'misconfigured' | 'unavailable' | 'running';
+  availability: AiAvailability;
   provider: ProviderState;
 }
 
@@ -391,34 +393,25 @@ export async function classificationState(
   );
   const row = rows[0]!;
   const provider = providerState('classification');
+  // Every pull request with neither a result nor a failure. Classification is swept rather than
+  // requested, so a backlog is work that is genuinely coming — which is what makes it the right
+  // input to "is anything still owed" (design D13).
+  const pending = Math.max(0, row.total - row.classified - row.failed);
   return {
     enabled: settings.enabled,
     classified: row.classified,
     failed: row.failed,
     corrected: row.corrected,
-    pending: Math.max(0, row.total - row.classified - row.failed),
+    pending,
     version: classificationVersion(),
     pausedReason: settings.pausedReason,
-    availability: availabilityOf(settings.enabled, provider, row.failed, row.classified),
+    availability: deriveAvailability({
+      provider: provider.state,
+      enabled: settings.enabled,
+      succeeded: row.classified,
+      failed: row.failed,
+      outstanding: pending,
+    }),
     provider,
   };
-}
-
-/**
- * "Nothing is classified" has several causes and they are not interchangeable to an owner: one is
- * their choice, one is the deployment's, one is a mistake, and one is a fault.
- */
-function availabilityOf(
-  enabled: boolean,
-  provider: ProviderState,
-  failed: number,
-  classified: number,
-): ClassificationState['availability'] {
-  if (provider.state === 'unconfigured') return 'unconfigured';
-  if (provider.state === 'misconfigured') return 'misconfigured';
-  if (!enabled) return 'off';
-  // Configured and on, but every attempt so far has failed: the provider is reachable in
-  // configuration and not in practice.
-  if (failed > 0 && classified === 0) return 'unavailable';
-  return 'running';
 }

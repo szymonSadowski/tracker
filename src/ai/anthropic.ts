@@ -22,6 +22,8 @@ import type { AiOutcome, AiProvider, AiRequest, AiTask, DeferredRun } from './pr
  */
 export class AnthropicProvider implements AiProvider {
   readonly name = 'anthropic-batch';
+  /** The one identity that defers: it accepts work and answers within the day (design D14). */
+  readonly dispatch = 'batch' as const;
 
   private readonly client: Anthropic;
 

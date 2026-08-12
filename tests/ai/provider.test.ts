@@ -67,7 +67,10 @@ function config(overrides: Partial<AiConfig> = {}): AiConfig {
 
 /** A gateway that answers from a script and records exactly what it was sent. */
 function stubGateway(
-  reply: (body: Record<string, unknown>, call: number) => {
+  reply: (
+    body: Record<string, unknown>,
+    call: number,
+  ) => {
     status?: number;
     body?: string;
     content?: unknown;
@@ -156,7 +159,12 @@ describe('provider resolution', () => {
   it('builds an OpenAI-compatible provider from an endpoint, credential, and model', () => {
     const provider = resolveProvider(
       'classification',
-      config({ provider: 'openai-compatible', baseUrl: 'https://llm.internal/v1', apiKey: 'k', model: 'm' }),
+      config({
+        provider: 'openai-compatible',
+        baseUrl: 'https://llm.internal/v1',
+        apiKey: 'k',
+        model: 'm',
+      }),
     );
 
     expect(provider).toBeInstanceOf(SdkProvider);
@@ -251,7 +259,9 @@ describe('provider resolution', () => {
     expect(urls[0]).not.toContain('batches');
     // The schema travels natively here, so it is not also pasted into the instruction block.
     expect(bodies[0]).toMatchObject({ output_config: { format: { type: 'json_schema' } } });
-    expect(JSON.stringify(bodies[0]!.system)).toBe(JSON.stringify([{ type: 'text', text: TASK.instructionPrefix }]));
+    expect(JSON.stringify(bodies[0]!.system)).toBe(
+      JSON.stringify([{ type: 'text', text: TASK.instructionPrefix }]),
+    );
     expect(outcomes[0]).toMatchObject({ status: 'ok', value: { colour: 'blue' } });
   });
 
@@ -280,11 +290,14 @@ describe('provider resolution', () => {
     expect(() => resolveProvider('classification', config({ provider: 'anthropic' }))).toThrow(
       /AI_API_KEY/,
     );
-    expect(() => resolveProvider('classification', config({ provider: 'openai', apiKey: 'k' }))).toThrow(
-      /AI_MODEL/,
-    );
     expect(() =>
-      resolveProvider('classification', config({ provider: 'openai-compatible', apiKey: 'k', model: 'm' })),
+      resolveProvider('classification', config({ provider: 'openai', apiKey: 'k' })),
+    ).toThrow(/AI_MODEL/);
+    expect(() =>
+      resolveProvider(
+        'classification',
+        config({ provider: 'openai-compatible', apiKey: 'k', model: 'm' }),
+      ),
     ).toThrow(/AI_BASE_URL/);
   });
 });
@@ -299,7 +312,12 @@ describe('the synchronous adapter', () => {
 
     expect(outcomes).toEqual([
       // Usage as the gateway reported it: what the ledger settles against (design D11).
-      { customId: 'a', status: 'ok', value: { colour: 'blue' }, usage: { inputTokens: 11, outputTokens: 7 } },
+      {
+        customId: 'a',
+        status: 'ok',
+        value: { colour: 'blue' },
+        usage: { inputTokens: 11, outputTokens: 7 },
+      },
     ]);
     expect(gateway.sent[0]).toMatchObject({
       model: 'test-model',
@@ -317,7 +335,9 @@ describe('the synchronous adapter', () => {
   it('carries the schema in the instructions when the transport will not', async () => {
     const gateway = stubGateway(() => ({ content: { colour: 'green' } }));
 
-    const outcomes = await collectOutcomes(syncProvider(gateway), [{ customId: 'a', content: 'x' }]);
+    const outcomes = await collectOutcomes(syncProvider(gateway), [
+      { customId: 'a', content: 'x' },
+    ]);
 
     expect(outcomes[0]!.status).toBe('ok');
     const system = (gateway.sent[0]!.messages as { content: string }[])[0]!.content;
@@ -364,7 +384,9 @@ describe('the synchronous adapter', () => {
     const gateway = stubGateway(() => ({ hang: true }));
 
     const outcome = (
-      await collectOutcomes(syncProvider(gateway, { maxRetries: 1 }), [{ customId: 'a', content: 'x' }])
+      await collectOutcomes(syncProvider(gateway, { maxRetries: 1 }), [
+        { customId: 'a', content: 'x' },
+      ])
     )[0]!;
 
     expect(outcome).toMatchObject({ customId: 'a', status: 'failed' });
@@ -378,7 +400,13 @@ describe('the synchronous adapter', () => {
         object: 'chat.completion',
         created: 0,
         model: 'test-model',
-        choices: [{ index: 0, message: { role: 'assistant', content: 'not json at all' }, finish_reason: 'stop' }],
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: 'not json at all' },
+            finish_reason: 'stop',
+          },
+        ],
       }),
     }));
 
@@ -420,7 +448,11 @@ describe('the synchronous adapter', () => {
           created: 0,
           model: 'test-model',
           choices: [
-            { index: 0, message: { role: 'assistant', content: '{"colour":"blue"}' }, finish_reason: 'stop' },
+            {
+              index: 0,
+              message: { role: 'assistant', content: '{"colour":"blue"}' },
+              finish_reason: 'stop',
+            },
           ],
         }),
         { headers: { 'content-type': 'application/json' } },
@@ -431,7 +463,10 @@ describe('the synchronous adapter', () => {
       customId: `pr-${index}`,
       content: 'x',
     }));
-    const outcomes = await collectOutcomes(syncProvider({ fetchImpl }, { maxConcurrency: 2 }), requests);
+    const outcomes = await collectOutcomes(
+      syncProvider({ fetchImpl }, { maxConcurrency: 2 }),
+      requests,
+    );
 
     expect(outcomes).toHaveLength(8);
     expect(peak).toBeLessThanOrEqual(2);
@@ -452,7 +487,10 @@ describe('the Anthropic adapter', () => {
           results: async () => [
             {
               custom_id: 'a',
-              result: { type: 'succeeded', message: { content: [{ type: 'text', text: '{"colour":"blue"}' }] } },
+              result: {
+                type: 'succeeded',
+                message: { content: [{ type: 'text', text: '{"colour":"blue"}' }] },
+              },
             },
             { custom_id: 'b', result: { type: 'errored' } },
           ],
@@ -461,7 +499,11 @@ describe('the Anthropic adapter', () => {
     };
     const provider = new AnthropicProvider('test-model', { client: client as never });
 
-    const deferred = await provider.run(TASK, [{ customId: 'a', content: 'the change' }], async () => {});
+    const deferred = await provider.run(
+      TASK,
+      [{ customId: 'a', content: 'the change' }],
+      async () => {},
+    );
 
     expect(deferred).toEqual({ token: 'batch_1' });
     expect(created[0]).toMatchObject({
@@ -482,9 +524,9 @@ describe('the Anthropic adapter', () => {
     });
 
     const collected: AiOutcome[] = [];
-    expect(await provider.resume('batch_1', async (outcome) => void collected.push(outcome))).toEqual(
-      { pending: false },
-    );
+    expect(
+      await provider.resume('batch_1', async (outcome) => void collected.push(outcome)),
+    ).toEqual({ pending: false });
     expect(collected).toEqual([
       { customId: 'a', status: 'ok', value: { colour: 'blue' } },
       { customId: 'b', status: 'failed', reason: 'Batch request errored' },
@@ -568,6 +610,7 @@ describe('starting a run', () => {
   class FakeBatchProvider implements AiProvider {
     readonly name = 'fake-batch';
     readonly model = 'test-model';
+    readonly dispatch = 'batch' as const;
     submitted: AiRequest[][] = [];
     hasEnded = false;
     constructor(private readonly answers: AiOutcome[] = []) {}
@@ -644,9 +687,7 @@ describe('starting a run', () => {
       onResult: async () => {},
       priority: 200,
     });
-    await db().query(
-      `UPDATE jobs SET state = 'running' WHERE type = 'workspace.collect_ai_run'`,
-    );
+    await db().query(`UPDATE jobs SET state = 'running' WHERE type = 'workspace.collect_ai_run'`);
 
     const outcome = await collectRun(db(), workspace.id, provider, 'batch_1', {
       feature: 'classification',
@@ -742,14 +783,16 @@ describe('result interpretation', () => {
         ? ({ ok: true, value: 'blue' } as const)
         : ({ ok: false, reason: 'colour outside the fixed set' } as const);
 
-    expect(interpretResult({ customId: 'a', status: 'ok', value: { colour: 'blue' } }, validate)).toEqual(
-      { customId: 'a', status: 'ok', value: 'blue' },
-    );
+    expect(
+      interpretResult({ customId: 'a', status: 'ok', value: { colour: 'blue' } }, validate),
+    ).toEqual({ customId: 'a', status: 'ok', value: 'blue' });
     expect(
       interpretResult({ customId: 'a', status: 'ok', value: { colour: 'puce' } }, validate),
     ).toEqual({ customId: 'a', status: 'failed', reason: 'colour outside the fixed set' });
     // A transport failure passes straight through.
-    expect(interpretResult({ customId: 'a', status: 'failed', reason: 'timeout' }, validate)).toEqual({
+    expect(
+      interpretResult({ customId: 'a', status: 'failed', reason: 'timeout' }, validate),
+    ).toEqual({
       customId: 'a',
       status: 'failed',
       reason: 'timeout',
@@ -788,7 +831,9 @@ describe('the AI seam is server-side only', () => {
 
   it('is imported only by server modules and job handlers', () => {
     const importers = [...sourceFiles('src'), ...sourceFiles('app')].filter(
-      (file) => !file.startsWith(join('src', 'ai')) && /from '[^']*\/ai\/[a-z-]+'/.test(readFileSync(file, 'utf8')),
+      (file) =>
+        !file.startsWith(join('src', 'ai')) &&
+        /from '[^']*\/ai\/[a-z-]+'/.test(readFileSync(file, 'utf8')),
     );
 
     // Client components are the thing being excluded; a file carrying 'use client' must never
@@ -806,6 +851,9 @@ describe('the AI seam is server-side only', () => {
 
     // Two adapter files and nothing else. A feature that wanted to reach a model directly would
     // have to appear here first (design D2, D10).
-    expect(importers.sort()).toEqual([join('src', 'ai', 'anthropic.ts'), join('src', 'ai', 'sdk.ts')]);
+    expect(importers.sort()).toEqual([
+      join('src', 'ai', 'anthropic.ts'),
+      join('src', 'ai', 'sdk.ts'),
+    ]);
   });
 });

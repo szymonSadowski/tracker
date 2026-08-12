@@ -37,6 +37,7 @@ const db = databaseFixture();
 class FakeProvider implements AiProvider {
   readonly name = 'fake';
   readonly model = 'fake-model';
+  readonly dispatch = 'sync' as const;
   seen: AiRequest[] = [];
   task: AiTask | null = null;
 
@@ -52,11 +53,13 @@ class FakeProvider implements AiProvider {
   }
 }
 
-const answering = (value: unknown) => (customId: string): AiOutcome => ({
-  customId,
-  status: 'ok',
-  value,
-});
+const answering =
+  (value: unknown) =>
+  (customId: string): AiOutcome => ({
+    customId,
+    status: 'ok',
+    value,
+  });
 
 const SCORED = answering({
   complexity: 3,
@@ -395,8 +398,15 @@ describe('an insight is a glance, not a review', () => {
 
     await generateInsights(db(), workspaceId, deps(provider, BUGGY));
 
-    const schema = provider.task!.schema as { properties: Record<string, unknown>; additionalProperties: boolean };
-    expect(Object.keys(schema.properties).sort()).toEqual(['complexity', 'description', 'rationale']);
+    const schema = provider.task!.schema as {
+      properties: Record<string, unknown>;
+      additionalProperties: boolean;
+    };
+    expect(Object.keys(schema.properties).sort()).toEqual([
+      'complexity',
+      'description',
+      'rationale',
+    ]);
     expect(schema.additionalProperties).toBe(false);
   });
 
@@ -449,7 +459,10 @@ describe('insights never alter a deterministic metric', () => {
     const ratios = () =>
       workMixSeries(
         scope,
-        { period: { start: BASE_TIME, end: at(24), label: 'a day' }, repositoryIds: [repositoryId] },
+        {
+          period: { start: BASE_TIME, end: at(24), label: 'a day' },
+          repositoryIds: [repositoryId],
+        },
         { granularity: 'day' },
       );
 
@@ -490,14 +503,17 @@ describe('insights never alter a deterministic metric', () => {
     expect(
       await workMixSeries(
         scope,
-        { period: { start: BASE_TIME, end: at(24), label: 'a day' }, repositoryIds: [repositoryId] },
+        {
+          period: { start: BASE_TIME, end: at(24), label: 'a day' },
+          repositoryIds: [repositoryId],
+        },
         { granularity: 'day' },
       ),
     ).not.toHaveLength(0);
 
     // No deterministic query names the insight table at all.
     const { rows } = await db().query<{ count: number }>(
-      "SELECT count(*)::int AS count FROM pr_insights WHERE workspace_id = $1",
+      'SELECT count(*)::int AS count FROM pr_insights WHERE workspace_id = $1',
       [workspaceId],
     );
     expect(rows[0]!.count).toBe(0);

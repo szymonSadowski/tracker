@@ -222,6 +222,9 @@ export async function startClassificationBatch(
         pullRequestId: input.pullRequestId,
         contentHash: contentHash(input),
       })),
+      // Recorded on the claim so its expiry horizon describes this run rather than whatever
+      // provider is configured when the claim is next read (design D14).
+      deps.provider.dispatch,
     ),
   );
 

@@ -14,10 +14,13 @@ import {
   observedStatus,
   reclaimBefore,
   unclaimedClause,
-  RUN_TTL_MS,
+  BATCH_RUN_TTL_MS,
+  SYNC_RUN_TTL_MS,
+  type DispatchKind,
 } from '../ai/claims';
 import { aiDefaults } from '../config/env';
 import { outstandingRequestIds } from '../jobs/requests';
+import { deriveAvailability, type AiAvailability } from '../surfaces/ai-availability';
 import {
   bandForScore,
   insightContentHash,
@@ -126,9 +129,10 @@ export async function saveInsightSettings(
 
 /**
  * How long a dispatched run may stay unresolved before its claim is reclaimed. Both AI features
- * share it; see `../ai/claims` for why it is the length it is.
+ * share these, and which applies to a claim is the kind of run that set it (design D14); see
+ * `../db/claim-window` for why each is the length it is.
  */
-export const INSIGHT_RUN_TTL_MS = RUN_TTL_MS;
+export const INSIGHT_RUN_TTL_MS = { sync: SYNC_RUN_TTL_MS, batch: BATCH_RUN_TTL_MS } as const;
 
 /**
  * Pull requests eligible for an insight: those whose insight inputs changed, or whose revision is
@@ -154,7 +158,7 @@ export async function listEligible(
     now?: Date;
   } = {},
 ): Promise<InsightInput[]> {
-  const claimCutoff = reclaimBefore(options.now);
+  const horizons = reclaimBefore(options.now);
   const requested = options.pullRequestIds ? [...options.pullRequestIds] : null;
   if (requested !== null && requested.length === 0) return [];
 
@@ -193,9 +197,9 @@ export async function listEligible(
         AND ($2::uuid IS NULL OR pr.repository_id = $2)
         AND ($4::uuid[] IS NULL OR pr.id = ANY($4::uuid[]))
         AND COALESCE(i.human_corrected, false) = false
-        -- A claim younger than the run TTL holds the pull request; an older one has been
-        -- abandoned by whatever dispatched it and is reclaimed here.
-        AND ${unclaimedClause('i', '$5')}
+        -- A claim younger than its kind's run TTL holds the pull request; an older one has been
+        -- abandoned by whatever dispatched it and is reclaimed here (design D14).
+        AND ${unclaimedClause('i', { sync: '$5', batch: '$6' })}
       ORDER BY COALESCE(pr.merged_at, pr.opened_at) DESC
       LIMIT $3`,
     [
@@ -203,7 +207,8 @@ export async function listEligible(
       options.repositoryId ?? null,
       options.limit ?? 100,
       requested,
-      claimCutoff,
+      horizons.sync,
+      horizons.batch,
     ],
   );
 
@@ -245,10 +250,7 @@ export async function listEligible(
     }))
     .filter(
       ({ input, storedHash, storedVersion, reclaimed }) =>
-        asked ||
-        reclaimed ||
-        storedVersion !== version ||
-        storedHash !== insightContentHash(input),
+        asked || reclaimed || storedVersion !== version || storedHash !== insightContentHash(input),
     )
     .map(({ input }) => input);
 }
@@ -266,6 +268,8 @@ export async function claimInsights(
   workspaceId: string,
   runId: string,
   inputs: readonly InsightInput[],
+  /** How long the claim may be held is decided by this, and it is stored on it (design D14). */
+  dispatch: DispatchKind,
 ): Promise<void> {
   await claimForRun(
     db,
@@ -277,6 +281,7 @@ export async function claimInsights(
       pullRequestId: input.pullRequestId,
       contentHash: insightContentHash(input),
     })),
+    dispatch,
   );
 }
 
@@ -291,7 +296,13 @@ export async function isClaimed(
 }
 
 export type InsightResult =
-  | { status: 'insighted'; score: number; description: string; rationale: string; diffTruncated: boolean }
+  | {
+      status: 'insighted';
+      score: number;
+      description: string;
+      rationale: string;
+      diffTruncated: boolean;
+    }
   | { status: 'failed'; reason: string };
 
 /**
@@ -463,7 +474,7 @@ export interface InsightState {
   truncated: number;
   version: string;
   pausedReason: string | null;
-  availability: 'off' | 'unconfigured' | 'misconfigured' | 'unavailable' | 'running';
+  availability: AiAvailability;
   /**
    * Whether a member may ask for a pull request to be analyzed: insights permitted here and a
    * provider configured (design D12).
@@ -506,25 +517,33 @@ export async function insightState(db: Queryable, workspaceId: string): Promise<
    * reported abandoned claims as work in progress: a queue that was not moving because it was not
    * a queue.
    */
+  const horizons = reclaimBefore();
   const { rows: outstanding } = await db.query<{ pending: number }>(
     `SELECT count(*)::int AS pending FROM (
        SELECT i.pull_request_id::text
          FROM pr_insights i
-        WHERE i.workspace_id = $1 AND ${observedStatus('i', '$2')} = 'pending'
+        WHERE i.workspace_id = $1
+          AND ${observedStatus('i', { sync: '$2', batch: '$3' })} = 'pending'
         UNION
        ${outstandingRequestIds('$1')}
      ) owed`,
-    [workspaceId, reclaimBefore()],
+    [workspaceId, horizons.sync, horizons.batch],
   );
   const pending = outstanding[0]?.pending ?? 0;
   const provider = providerState('insights');
 
-  let availability: InsightState['availability'];
-  if (provider.state === 'unconfigured') availability = 'unconfigured';
-  else if (provider.state === 'misconfigured') availability = 'misconfigured';
-  else if (!settings.enabled) availability = 'off';
-  else if (row.failed > 0 && row.insighted === 0) availability = 'unavailable';
-  else availability = 'running';
+  /**
+   * Derived where classification derives it, from the same three counts (design D13). `pending` is
+   * the input this used to be missing: without it, one failure over four analyses in flight read as
+   * total failure while those four were running.
+   */
+  const availability = deriveAvailability({
+    provider: provider.state,
+    enabled: settings.enabled,
+    succeeded: row.insighted,
+    failed: row.failed,
+    outstanding: pending,
+  });
 
   return {
     enabled: settings.enabled,

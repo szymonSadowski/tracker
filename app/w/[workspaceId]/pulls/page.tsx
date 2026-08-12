@@ -7,7 +7,6 @@ import {
   parseBucketWindow,
   periodOfDays,
   type MetricScope,
-  type PullRequestListItem,
 } from '@/analysis/aggregate';
 import { listTeams, listRoster } from '@/teams/store';
 import { insightState } from '@/insights/store';
@@ -17,158 +16,16 @@ import { CoverageNotice, PeriodSelector } from '@/ui/components';
 import { SyncRepositoryButton } from './sync-repository';
 import { requestInsightAction } from './actions';
 import { overrideComplexityAction } from '../settings/actions';
-import {
-  formatDate,
-  formatDuration,
-  PERIOD_OPTIONS,
-  UNAVAILABLE,
-} from '@/ui/format';
+import { formatDate, formatDuration, PERIOD_OPTIONS, UNAVAILABLE } from '@/ui/format';
 import { parsePeriodDays } from '@/ui/view-state';
 import { complexityDisplay } from '@/surfaces/pull-request-row';
-
+import { availabilityDescription } from '@/surfaces/ai-availability';
 /**
- * One row's complexity (design D9, D12, spec: analytics-dashboard).
- *
- * A native `<details>`, so the expansion ships no client JavaScript, makes no request, and
- * certainly triggers no model call — the page is a server component and stays one (design D1,
- * D10). Everything shown here is a stored value.
- *
- * `canRequest` says insights are permitted for this workspace and the provider is configured. It
- * is what decides whether an `AI Analyze` control appears at all: with insights off there is no
- * control, and nothing this page renders can enqueue anything on its own.
+ * The two insight cells, outside this module so a test can render them (design D15). What decides
+ * whether a control appears is `complexityDisplay`; what a control is allowed to do is re-checked
+ * inside the action it posts to (design D10).
  */
-function ComplexityCell({
-  pullRequest,
-  canRequest,
-  workspaceId,
-  isOwner,
-}: {
-  pullRequest: PullRequestListItem;
-  canRequest: boolean;
-  workspaceId: string;
-  isOwner: boolean;
-}) {
-  // Which of the three states this row is in, decided in `surfaces/pull-request-row` rather than
-  // in a ternary here. Rendering reads the answer; it does not make it.
-  const display = complexityDisplay(pullRequest, { canRequest });
-
-  // Clicking this enqueues a job and returns — it never waits on a model (design D1, D12). On a row
-  // that already has an insight it asks for a second look, and the existing one stays on screen
-  // until the new result replaces it, so the label says which of the two it is.
-  const analyze = display.canAnalyze ? (
-    <form className="analyze" action={requestInsightAction.bind(null, workspaceId)}>
-      <input type="hidden" name="pullRequestId" value={pullRequest.id} />
-      <button type="submit">
-        {display.kind === 'insight' ? 'Re-analyze' : 'AI Analyze'}
-      </button>
-    </form>
-  ) : null;
-  const override = isOwner ? (
-    // A plain form posting a score to a server action, which re-checks owner access itself. The
-    // control being rendered is not the authorization (design D10).
-    <form
-      className="complexity-override"
-      action={overrideComplexityAction.bind(null, workspaceId)}
-    >
-      <input type="hidden" name="pullRequestId" value={pullRequest.id} />
-      <label>
-        Set complexity
-        <select name="score" defaultValue={String(pullRequest.complexityScore ?? 3)}>
-          {[1, 2, 3, 4, 5].map((score) => (
-            <option key={score} value={score}>
-              {score}
-            </option>
-          ))}
-        </select>
-      </label>
-      <button type="submit">Save</button>
-    </form>
-  ) : null;
-
-  /**
-   * *Pending* and *unavailable* are different claims: one says an insight is coming, the other says
-   * none is (spec: "An entry is awaiting its insight").
-   *
-   * A request that has not reached a worker yet says *Queued* rather than *Pending* — it is the
-   * acknowledgement of the click, and it appears on the very next render because the queued job is
-   * what the row is read against. Saying *Pending* for it would claim a model has the change when
-   * the queue has only the request; the wait between the two is minutes, not milliseconds.
-   */
-  if (display.kind === 'pending') {
-    return (
-      <span className="muted">{display.stage === 'requested' ? 'Queued' : 'Pending'}</span>
-    );
-  }
-
-  if (display.kind === 'absent') {
-    /**
-     * Nobody has asked. The control *is* the state — an `AI Analyze` button says "no insight, and
-     * you can have one" more directly than the words "Not available" sitting next to it, and the
-     * two together wrapped the cell onto two cramped lines for no added meaning.
-     *
-     * The expandable disclosure survives only where it carries something: a reason the last attempt
-     * failed, or an owner's manual override. With nothing to expand and no control to offer, the
-     * cell is the plain unavailable text.
-     */
-    const detail = display.failureReason ? (
-      <details className="complexity">
-        <summary>{UNAVAILABLE}</summary>
-        <div className="complexity-detail">
-          <p className="muted">No insight is available for this pull request: {display.failureReason}</p>
-          {override}
-        </div>
-      </details>
-    ) : null;
-
-    if (analyze) {
-      return (
-        <div className="complexity-absent">
-          {analyze}
-          {detail}
-        </div>
-      );
-    }
-    return (
-      detail ?? (
-        <div className="complexity-absent">
-          <span className="muted">{UNAVAILABLE}</span>
-          {override}
-        </div>
-      )
-    );
-  }
-
-  return (
-    <details className="complexity">
-      <summary>
-        <span className={`chip band-${display.band}`}>{display.band}</span>{' '}
-        <span className="complexity-line">{display.description}</span>
-      </summary>
-      <div className="complexity-detail">
-        <p>{display.description}</p>
-        <p className="muted">
-          Complexity {display.score} of 5
-          {display.correctedByOwner ? ' — set by a workspace owner' : ''}
-        </p>
-        {display.rationale ? <p className="muted">{display.rationale}</p> : null}
-        {display.truncated ? (
-          <p className="muted">
-            Formed from part of the change: some files or content were omitted by size limits or
-            excluded paths.
-          </p>
-        ) : null}
-        {/* Said here rather than in the summary: what the row shows is still the current answer,
-            and the fact that a newer one is being computed is detail, not a change of state. */}
-        {display.reanalyzing ? (
-          <p className="muted">Being analyzed again. This is the previous result until it lands.</p>
-        ) : null}
-        <p className="muted">A generated summary of the change, not review feedback.</p>
-        {analyze}
-        {override}
-      </div>
-    </details>
-  );
-}
+import { ComplexityCell, InsightCell } from '@/ui/insight-cells';
 
 /**
  * The pull requests behind the metrics, filterable by repository, author, team, and state. Opened
@@ -396,22 +253,20 @@ export default async function PullRequestsPage({
         <p className="notice">{insights.pausedReason}</p>
       ) : null}
 
+      {/*
+        One description per state, from `surfaces/ai-availability`, so this page, workspace
+        settings, and the complexity chart cannot word the same union three different ways — which
+        is how settings came to assert a provider fault while this page, corrected once already,
+        said the truthful thing (design D13, spec: "The same state is described identically wherever
+        it appears"). What is local to this surface is the consequence, not the state.
+      */}
       {insightsRunning ? null : (
         <p className="notice">
-          {insights.availability === 'unconfigured'
-            ? 'Complexity is unavailable: this deployment has no model provider configured. Every other column and filter is unaffected.'
-            : insights.availability === 'misconfigured'
-              ? 'Complexity is unavailable: the model provider is configured incorrectly. Every other column and filter is unaffected.'
-              : insights.availability === 'off'
-                ? 'Complexity is unavailable: insights are turned off for this workspace. A workspace owner can turn them on in settings.'
-                : /*
-                     Not "the provider is not responding", which nothing here checked, and not
-                     "insights will resume on a later run", which stopped being true when the sweep
-                     was removed: nothing is coming for a pull request nobody has asked about
-                     (design D12). What this state actually is: every attempt so far has failed, the
-                     reason is stored on each row that failed, and the way forward is to ask again.
-                   */
-                  'Complexity is unavailable: every analysis attempted so far has failed. Each pull request that failed carries its reason; the analyze control asks again.'}
+          {availabilityDescription(insights.availability, 'insights')} Complexity and the insight
+          description are unavailable; every other column and filter is unaffected.{' '}
+          {insights.availability === 'off' && access.role === 'owner' ? (
+            <Link href={`/w/${workspaceId}/settings`}>Turn insights on in settings</Link>
+          ) : null}
         </p>
       )}
 
@@ -429,59 +284,73 @@ export default async function PullRequestsPage({
               <th>To first review</th>
               <th>Size</th>
               <th className="complexity-column">Complexity</th>
+              <th className="insights-column">Insights</th>
             </tr>
           </thead>
           <tbody>
-            {pullRequests.map((pullRequest) => (
-              <tr key={pullRequest.id}>
-                <td>
-                  {pullRequest.url ? (
-                    <a href={pullRequest.url} target="_blank" rel="noreferrer">
-                      #{pullRequest.number} {pullRequest.title}
-                    </a>
-                  ) : (
-                    <>
-                      #{pullRequest.number} {pullRequest.title}
-                    </>
-                  )}
-                </td>
-                <td>{pullRequest.repositoryFullName}</td>
-                <td>{pullRequest.authorLogin ?? UNAVAILABLE}</td>
-                <td className="numeric">
-                  {formatDate(state === 'merged' ? pullRequest.mergedAt : pullRequest.openedAt)}
-                </td>
-                <td className={`numeric${pullRequest.cycleTimeSeconds === null ? ' absent' : ''}`}>
-                  {formatDuration(pullRequest.cycleTimeSeconds)}
-                </td>
-                <td
-                  className={`numeric${
-                    pullRequest.timeToFirstReviewSeconds === null ? ' absent' : ''
-                  }`}
-                >
-                  {formatDuration(pullRequest.timeToFirstReviewSeconds)}
-                </td>
-                <td className="numeric">
-                  {pullRequest.sizeBucket?.toUpperCase() ?? UNAVAILABLE}{' '}
-                  {pullRequest.additions !== null ? (
-                    <span className="muted">
-                      +{pullRequest.additions}/−{pullRequest.deletions ?? 0}
-                    </span>
-                  ) : null}
-                </td>
-                <td
-                  className={`complexity-column${
-                    pullRequest.complexityBand === null ? ' absent' : ''
-                  }`}
-                >
-                  <ComplexityCell
-                    pullRequest={pullRequest}
-                    canRequest={insights.canRequest}
-                    workspaceId={workspaceId}
-                    isOwner={access.role === 'owner'}
-                  />
-                </td>
-              </tr>
-            ))}
+            {pullRequests.map((pullRequest) => {
+              // One state per row, read by both insight columns (design D15).
+              const display = complexityDisplay(pullRequest, { canRequest: insights.canRequest });
+              return (
+                <tr key={pullRequest.id}>
+                  <td>
+                    {pullRequest.url ? (
+                      <a href={pullRequest.url} target="_blank" rel="noreferrer">
+                        #{pullRequest.number} {pullRequest.title}
+                      </a>
+                    ) : (
+                      <>
+                        #{pullRequest.number} {pullRequest.title}
+                      </>
+                    )}
+                  </td>
+                  <td>{pullRequest.repositoryFullName}</td>
+                  <td>{pullRequest.authorLogin ?? UNAVAILABLE}</td>
+                  <td className="numeric">
+                    {formatDate(state === 'merged' ? pullRequest.mergedAt : pullRequest.openedAt)}
+                  </td>
+                  <td
+                    className={`numeric${pullRequest.cycleTimeSeconds === null ? ' absent' : ''}`}
+                  >
+                    {formatDuration(pullRequest.cycleTimeSeconds)}
+                  </td>
+                  <td
+                    className={`numeric${
+                      pullRequest.timeToFirstReviewSeconds === null ? ' absent' : ''
+                    }`}
+                  >
+                    {formatDuration(pullRequest.timeToFirstReviewSeconds)}
+                  </td>
+                  <td className="numeric">
+                    {pullRequest.sizeBucket?.toUpperCase() ?? UNAVAILABLE}{' '}
+                    {pullRequest.additions !== null ? (
+                      <span className="muted">
+                        +{pullRequest.additions}/−{pullRequest.deletions ?? 0}
+                      </span>
+                    ) : null}
+                  </td>
+                  <td
+                    className={`complexity-column${
+                      pullRequest.complexityBand === null ? ' absent' : ''
+                    }`}
+                  >
+                    <ComplexityCell
+                      display={display}
+                      pullRequestId={pullRequest.id}
+                      analyzeAction={requestInsightAction.bind(null, workspaceId)}
+                      overrideAction={
+                        access.role === 'owner'
+                          ? overrideComplexityAction.bind(null, workspaceId)
+                          : undefined
+                      }
+                    />
+                  </td>
+                  <td className={`insights-column${display.kind === 'insight' ? '' : ' absent'}`}>
+                    <InsightCell display={display} />
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       )}

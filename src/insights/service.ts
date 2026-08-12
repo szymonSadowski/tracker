@@ -33,12 +33,7 @@ import { loadMetricSettings } from '../analysis/settings';
 import { readBoundedDiff, type BoundedDiff } from './diff';
 import { isComplexityScore, type InsightInput } from './model';
 import { INSIGHT_SCHEMA, INSTRUCTION_PREFIX, pullRequestContent } from './prompt';
-import {
-  claimInsights,
-  listEligible,
-  recordInsight,
-  recordInsightForClaim,
-} from './store';
+import { claimInsights, listEligible, recordInsight, recordInsightForClaim } from './store';
 
 /** Below classification (200), which is below the file fill-in (150) (design D8). */
 export const INSIGHT_JOB_PRIORITY = 210;
@@ -279,7 +274,9 @@ export async function generateInsights(
    * Claim before dispatch, in one transaction. Between a batch's submission and its collection the
    * pull requests it covers are neither insighted nor eligible — without a claim they read as
    * eligible, and the next pass re-fetches their diffs and submits them a second time (design
-   * D11). A claim this run then abandons is reclaimed after `INSIGHT_RUN_TTL`.
+   * D11). A claim this run then abandons is reclaimed after the run TTL for its dispatch kind,
+   * which is recorded on the claim here because only this side knows which provider it went to
+   * (design D14).
    */
   await database.transaction((tx) =>
     claimInsights(
@@ -287,6 +284,7 @@ export async function generateInsights(
       workspaceId,
       runId,
       requests.map((request) => inputs.get(request.customId)!),
+      deps.provider.dispatch,
     ),
   );
 

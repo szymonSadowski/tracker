@@ -167,7 +167,7 @@ describe('a member asks for a pull request to be analyzed', () => {
     configuredProvider();
     const { workspaceId, memberId, pullRequestIds } = await scenario();
     const [input] = await listEligible(db(), workspaceId);
-    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+    await claimInsights(db(), workspaceId, 'run-1', [input!], 'batch');
 
     const outcome = await requestInsight(db(), {
       workspaceId,
@@ -470,7 +470,7 @@ describe('a request is visible before it is dispatched', () => {
     // thing throughout, and only the stage changes — the two halves of the wait overlap because the
     // claim is written inside the job, so neither hand-off can show *nothing has been asked*.
     const [input] = await listEligible(db(), workspaceId);
-    await claimInsights(db(), workspaceId, 'run-1', [input!]);
+    await claimInsights(db(), workspaceId, 'run-1', [input!], 'batch');
     await db().query(
       `UPDATE jobs SET state = 'succeeded' WHERE type = 'workspace.generate_insights'`,
     );
@@ -497,9 +497,7 @@ describe('a request is visible before it is dispatched', () => {
     // A job that has exhausted its attempts owes nothing further. The acknowledgement lapses with
     // it — no second expiry rule to keep in step with the claim's TTL, because there is no second
     // record.
-    await db().query(
-      `UPDATE jobs SET state = 'failed' WHERE type = 'workspace.generate_insights'`,
-    );
+    await db().query(`UPDATE jobs SET state = 'failed' WHERE type = 'workspace.generate_insights'`);
 
     const row = await rowFor(workspaceId, repositoryId);
     expect(complexityDisplay(row, { canRequest: true })).toMatchObject({

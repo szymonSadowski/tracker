@@ -77,7 +77,12 @@ watching one be analyzed is not.
   rather than being bound to one vendor, and gains "no provider is configured" as a named, visible
   state distinct from "the provider is unavailable".
 - `analytics-dashboard`: Three new presentation requirements — complexity on pull request list rows,
-  the description and rationale in pull request detail, and complexity distribution as a chart.
+  the description and rationale in pull request detail, and complexity distribution as a chart —
+  plus, from section 12, the state this feature is actually in when it is configured, on, and not
+  yet succeeding, which was unspecified and so was worded differently on every surface that showed
+  it — and, from section 13, the insight description as a column of its own rather than a truncated
+  line inside the complexity cell, and complexity as a trend over time on the personal and team
+  views alongside the distribution already there.
 
 ## Impact
 

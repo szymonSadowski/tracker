@@ -453,6 +453,121 @@ Authorization is re-checked server-side in the action, as with the complexity ov
 browser still holds no credential, knows no endpoint, and sees no provider identity: it sends a pull
 request id and receives nothing but a re-rendered row.
 
+### D13: Availability is derived from what is outstanding, not only from what has failed
+
+*Added on 2026-08-12, when task 11.8 finally ran against a real workspace on the synchronous path.
+It worked — a pull request went from Queued to a scored insight with a description, which is the
+delivery 7.4, 9.9, and 10.4 never reached. What the same screen also showed was the feature
+declaring itself broken while doing exactly that.*
+
+`insightState` derived availability as `failed > 0 && insighted === 0`. `pending` was never
+consulted. A workspace with one failure, no insight yet, and four analyses in flight therefore read
+as `unavailable`, and the banner said *every analysis attempted so far has failed* over work that
+was running and about to succeed. The state was not wrong about its two inputs; it was missing the
+third, and the third is the one that says whether anything is still coming.
+
+**Availability is a statement about the future, so it is derived from what is outstanding.**
+`unavailable` requires that nothing is owed: every attempt failed *and* nothing is pending. A
+workspace with work in flight is a distinct state that says so. This is the same distinction D11
+drew between *dispatch* and *completion*, applied to the read side — eligibility already knew that
+a claim means an answer is coming, and the availability derivation was the one place that did not.
+
+**The wording follows the derivation rather than being fixed separately.** Task 11.6 corrected this
+copy once already, and the copy was right about what it said: *the reason is on the rows that
+failed*. It was attached to a state the workspace should not have been in. The settings page kept
+an older wording — *the provider is not responding* — which the pull request list's own comment
+already documents as a claim nothing checks. One availability value now yields one description,
+consumed by the list, by settings, and by the complexity distribution, because three independent
+renderings of one union is how they came to disagree.
+
+*Alternative rejected:* leaving the derivation and softening the copy to cover both cases. A caption
+that has to hedge because it cannot tell whether work is running is a caption compensating for a
+missing input. The input exists — `pending` is computed two lines above.
+
+### D14: The run TTL is a property of the dispatch kind
+
+*Added on 2026-08-12, from the same screen.* One pull request sat at *Pending* with no control to
+ask again while its neighbour completed. Its claim had been written by a run that was killed before
+delivering, and `RUN_TTL_MS` is 26 hours.
+
+That constant is correct for what it was sized against. `src/db/claim-window.ts` argues it
+explicitly: reclaiming early is worse than reclaiming late, because a claim released while its run
+is alive gets the same pull request dispatched and billed twice, and 26 hours clears a batch
+provider's 24-hour window. The error is not the number — it is that **one constant now covers two
+provider kinds that D-11-era code did not distinguish.** Since 11.2, *when a provider answers* is
+part of its identity: `anthropic-batch` answers within a day, and `openai`, `anthropic`, and
+`openai-compatible` answer in place, bounded by `requestTimeoutMs` × retries — roughly three
+minutes, and always inside the drain pass that dispatched them.
+
+So the horizon becomes a property of the kind that set the claim. A synchronous run's claim cannot
+outlive its own pass, so it can expire in minutes without ever releasing a live run; a batch run's
+claim keeps 26 hours. The safety argument is unchanged and is the reason the horizons differ rather
+than being unified downward: each is sized to how long *that* kind of run can still deliver.
+
+This matters more than a stale row looks. A claim is what makes a pull request ineligible, and
+`observedStatus` renders an unexpired claim as *Pending* — which renders no control. For 26 hours a
+member can neither see a result nor ask for one, on a run that died in seconds.
+
+*Alternative rejected:* reclaiming a synchronous claim when the job holding it fails. It is more
+precise and it is not sufficient — the case that produced this is a pass killed mid-flight, which
+is exactly the case where no failure handler runs. The TTL is the backstop for the executor
+vanishing, which is why `reclaimStaleJobs` exists one layer down for the same reason.
+
+### D15: The description leaves the complexity cell and becomes its own column
+
+*Added on 2026-08-12.* The complexity cell carries four things — the band chip, a one-line
+description, an expandable detail, and the analyze control — and the description is the one that
+does not fit. `.complexity-line` truncates it to a single 22rem line with an ellipsis, so the row
+shows *"Replaces the hand-rolled OpenAI-compatible fetch a…"* and the sentence has to be expanded to
+be read at all.
+
+That truncation was right when complexity was one column of eight and the description was a hint
+attached to the band. It is wrong now that the description is the part people read: a band is three
+values and a glance, a description is a sentence, and putting a sentence inside a cell sized for a
+chip means it can only ever be a preview of itself.
+
+So they separate. **Complexity keeps the band chip and the expandable detail**; the detail is where
+the score, the rationale, the partial-view note, and the owner override live, and those belong with
+the band they qualify. **A new Insights column carries the description**, wrapped rather than
+truncated, with the row growing to fit it. The `<details>` disclosure stays in Complexity rather
+than moving or being duplicated — one row has one expansion, and the description being fully visible
+is what removes the reason to open it.
+
+*Alternative rejected:* keeping one column and letting the description wrap inside it. It preserves
+the association between band and sentence, and it makes the widest column in the table the one whose
+content is least predictable in length — the band chip ends up floating above a paragraph, and the
+column min-width that `.complexity-column` sets for the analyze control fights the wrap.
+
+### D16: Complexity over time is a trend line, over a stated denominator
+
+*Added on 2026-08-12, resolving the open question about whether the complexity distribution belongs
+on the team view, the personal view, or both.* The answer is both, but not by moving the
+distribution: the share chart answers *what mix of work was this*, and it stays where it is. The
+question the personal and team views ask is *is the work getting harder*, which a share chart
+answers only by reading three stacked bands against each other.
+
+So: mean complexity score per bucket, one line, on both the personal view and the team view.
+
+**The denominator is not optional, and it is the reason this needs a decision rather than a
+function.** Insights are generated on request (D12), so the analyzed set is self-selected — someone
+chose those pull requests. A mean over them is a mean over a sample nobody drew randomly, and
+plotted bare it reads as "the complexity of the work", which it is not. `complexitySeries` already
+faced this and settled it: shares are absent, not zero, for a bucket with nothing insighted, and
+`withoutInsight` is reported alongside. The trend follows the same two rules — **a bucket with no
+analyzed pull request is a gap in the line, never a zero**, and every rendering states how many of
+the bucket's merged pull requests the mean was computed over.
+
+*Alternative rejected:* a scatter of one point per merged pull request at its merge time.
+`mergeEventSeries` already produces exactly that shape — per pull request, on a timeline, capped and
+coverage-tracked — so it was the cheaper build and the more literal reading of "complexity on the
+timeline". It was not chosen: a sparse scatter over a self-selected subset invites reading density
+as activity, and the denominator problem above gets harder to state, not easier, when every point is
+individually visible.
+
+*Alternative rejected:* median rather than mean. On a 1–5 ordinal over the handful of pull requests
+a bucket typically carries, the median is usually an integer and the line moves in steps, which
+reads as a step change in the work rather than as the resolution limit it is.
+
 ## Risks / Trade-offs
 
 - **[R1] An OpenLLM gateway may not support `response_format: json_schema`.** → The adapter probes
@@ -567,9 +682,22 @@ workspace_insight_settings`, which by D5 cannot affect any other number.
 - The spend period is declared per period but `spend_period_start` is never compared to now, making
   the bound effectively a lifetime bound with no reset path. Whether the period should be calendar
   monthly, a rolling 30 days, or deployment-configurable is open; D11 requires only that it reset.
-- Whether the complexity distribution belongs on the team view, the personal view, or both. Step 6
+- ~~Whether the complexity distribution belongs on the team view, the personal view, or both. Step 6
   builds it on the team view, where the work mix already lives; adding the personal view later needs
-  no spec or schema change.
+  no spec or schema change.~~ **Resolved by D16**, and not by moving it. The distribution stays on
+  the team view; what both views gain is a different chart answering a different question — the
+  share chart says what mix of work a period was, the trend says whether the work is getting harder.
+- **Deferred to its own change: a deployment saying when it last executed.** Diagnosing section 12
+  needed the hosting platform's logs to establish that `/api/jobs/drain` had fired once in thirty
+  minutes. `vercel.json` carries no `crons` block by design (docs/deploy.md, "Driving the drain"), so
+  an external trigger is required — and when it is absent the queue does not stop. `/api/jobs/nudge`
+  keeps it moving, throttled to one pass a minute, for as long as somebody has a page open. A
+  deployment in that state is not visibly broken but intermittently alive, which on this feature's
+  surface reads like a model provider failing. The job-execution spec requires a pass that runs and
+  achieves nothing to be distinguishable from one that is not running, *from its reported counts* —
+  a trigger that never fires produces no counts to read. Worth fixing; it is schema plus a surface
+  plus docs to report a condition whose remedy is configuring the trigger, which is why it is not
+  here.
 - Whether the D7 byte caps (16 KB per file, 128 KB total) are the right trade between cost and
   scoring quality. They are constants, and the `diff_truncated` rate observed in step 8 is the
   evidence for changing them.
