@@ -6,6 +6,7 @@
  * *unavailable*, a partial view says it is partial, an insight is never presented as review
  * feedback, and enabling the feature discloses what it sends.
  */
+import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { databaseFixture } from '../helpers/db';
@@ -829,5 +830,46 @@ describe('the complexity trend', () => {
     }
     // And the distribution stays where it was rather than moving (design D16).
     expect(readFileSync('app/w/[workspaceId]/page.tsx', 'utf8')).toContain('ComplexityView');
+  });
+});
+
+/**
+ * The list fits the shell it is drawn in.
+ *
+ * Nine columns, two of them prose, inside 1080px: left to content sizing the table overflowed and
+ * the *page* scrolled sideways, taking the filters and the heading with it. The shares are declared
+ * in a `<colgroup>` and held by `table-layout: fixed`, which only works while the shares are
+ * complete and match the columns — a tenth column added without one silently reintroduces the bug,
+ * and that is what this guards.
+ */
+describe('the pull request table fits its shell', () => {
+  const source = () =>
+    readFileSync('app/w/[workspaceId]/pulls/page.tsx', 'utf8').split('</table>')[0]!;
+
+  it('declares a share for every column, summing to the whole width', () => {
+    const shares = [...source().matchAll(/<col style=\{\{ width: '(\d+)%' \}\} \/>/g)].map(
+      (match) => Number(match[1]),
+    );
+    const columns = [...source().matchAll(/<th[ >]/g)].length;
+
+    expect(shares).toHaveLength(columns);
+    expect(shares.reduce((sum, share) => sum + share, 0)).toBe(100);
+  });
+
+  it('scrolls the table in its own box rather than the page', () => {
+    // Below the table's own minimum something has to give. It must not be the page: the filters
+    // above the table are how a viewer changes what they are looking at.
+    expect(source()).toContain('table-scroll');
+    expect(source()).toContain('pull-request-table');
+    const css = readFileSync('app/globals.css', 'utf8');
+    expect(css).toMatch(/\.table-scroll\s*\{[^}]*overflow-x:\s*auto/);
+    expect(css).toMatch(/\.pull-request-table\s*\{[^}]*table-layout:\s*fixed/);
+  });
+
+  it('never breaks a figure across lines', () => {
+    // `+2239/−476` broken after the 7 renders as `+2239/−47` and `6`, which is a different number
+    // and reads as one. The wrapping that lets a long login break must not reach the counts.
+    const css = readFileSync('app/globals.css', 'utf8');
+    expect(css).toMatch(/\.pull-request-table td\.numeric\s*\{[^}]*overflow-wrap:\s*normal/);
   });
 });

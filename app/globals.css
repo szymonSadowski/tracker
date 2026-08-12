@@ -768,27 +768,71 @@ td.absent {
 }
 
 /*
- * The column is sized for the widest of the three states it must hold — a band chip with its score,
- * a pending word, and the analyze control — so none of them wraps at the list's normal widths.
- * Without it the cell took whatever the other columns left over, which was less than the button.
+ * The pull request list is the widest table in the product: nine columns inside a 1080px shell,
+ * two of which carry prose. Content sizing cannot fit that, and the way it fails is the page
+ * scrolling sideways rather than a cell wrapping — `td.numeric` is `nowrap`, so a "Not available"
+ * in two of the columns claims its full width on one line, and a `min-width` on the description
+ * took a further share off the top before the others had asked for anything.
  *
- * Re-checked when the description moved out (design D15). The cell now holds *less* than the 9rem
- * was sized for, and the constraint is unchanged because it was never the description that set it:
- * "AI Analyze" on one line is what needs the width, and there are eight columns competing for it
- * now rather than seven.
+ * So the shares are declared in the page's `<colgroup>` and this holds them. Under a fixed layout
+ * a column is what it was given: content wraps inside it and never widens it, so no title, login,
+ * or description can push the table past the shell. It is scoped to this table because the numeric
+ * `nowrap` above is right everywhere else — those tables have three or four columns and room to
+ * spare.
  */
-.complexity-column {
-  min-width: 9rem;
+.pull-request-table {
+  table-layout: fixed;
+  /*
+   * The floor lives on the table, not on a column: under a fixed layout a `min-width` on a cell is
+   * ignored, so a share that rounds small simply clips its contents — measured, the analyze control
+   * spilled out of its cell below about 800px while every column still reported a tidy width.
+   *
+   * 60rem is what the narrowest column needs to still hold that control. Below it the wrapper
+   * scrolls rather than the columns shrinking further.
+   */
+  min-width: 60rem;
 }
 
 /*
- * The description's column takes a real share of the table rather than whatever is left after the
- * other seven have taken theirs — a wrapped sentence in a 6rem column is a column of syllables.
+ * Nine columns stop fitting a phone at any share, and the failure that matters is *which box*
+ * scrolls. The page scrolling sideways takes the filters and the heading with it; the table
+ * scrolling inside its own box leaves the rest of the page where it was.
  */
-.insights-column {
-  min-width: 16rem;
-  width: 28%;
+.table-scroll {
+  overflow-x: auto;
 }
+
+/*
+ * A long login or an unbroken path has nowhere to wrap; under a fixed layout it would spill into
+ * its neighbour. Breaking one mid-word is ugly and it is lossless — every character is still on
+ * screen, in order — which is the trade this makes.
+ */
+.pull-request-table td,
+.pull-request-table th {
+  overflow-wrap: break-word;
+}
+
+/*
+ * Their whole reason for being `nowrap` is that a number should not be split across lines. An
+ * *absent* one is two ordinary words, and holding those on one line costs the description column
+ * about 7rem for no reading benefit — so the cell may wrap.
+ *
+ * But it may not break *inside* a figure, which is the one thing the rule above would do to it:
+ * `+2239/−476` broken after the `7` renders as `+2239/−47` and `6`, which is a different number and
+ * reads as one. `normal` confines the break to the opportunity the solidus already offers, so the
+ * counts land whole on the next line or not at all.
+ */
+.pull-request-table td.numeric {
+  white-space: normal;
+  overflow-wrap: normal;
+}
+
+/*
+ * `.complexity-column` and `.insights-column` carry no width of their own any more. The shares are
+ * declared in the page's `<colgroup>`, where a fixed layout actually reads them, and the floor that
+ * keeps the analyze control inside its cell is `min-width` on the table above. They stay as the
+ * names of the two columns, which is what `td.absent` composes onto.
+ */
 
 .analyze button {
   background: none;
