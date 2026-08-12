@@ -11,6 +11,9 @@
  * component becomes a build failure rather than a leaked credential (design D10).
  */
 import 'server-only';
+import type { DispatchKind } from '../db/claim-window';
+
+export type { DispatchKind };
 
 /**
  * What a feature asks. Everything here is fixed per feature, not per item — which is what makes
@@ -85,6 +88,16 @@ export interface DeferredRun {
 export interface AiProvider {
   readonly name: string;
   readonly model: string;
+  /**
+   * Whether this provider answers in place or accepts work and answers later.
+   *
+   * Above the seam this is invisible to *what is asked* and to *what comes back* — the point of
+   * the interface. It is not invisible to how long a claim on a pull request may be held: a run
+   * that cannot outlive the pass that dispatched it is abandoned in minutes, and one that a
+   * provider is holding for a day is not (design D14). It is recorded on the claim rather than
+   * inferred later, so a deployment that changes provider mid-flight cannot mis-age a live run.
+   */
+  readonly dispatch: DispatchKind;
   /**
    * Work these requests, reporting each result through `onItem` as it lands — so a crash mid-chunk
    * loses only the items that had not completed (spec: "Background work is interrupted").

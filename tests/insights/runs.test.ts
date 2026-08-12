@@ -11,6 +11,7 @@ import { describe, expect, it, onTestFinished } from 'vitest';
 import { databaseFixture } from '../helpers/db';
 import {
   at,
+  BASE_TIME,
   seedCommit,
   seedContributor,
   seedFile,
@@ -20,14 +21,12 @@ import {
   seedWorkspace,
 } from '../helpers/factories';
 import { analyzePullRequest } from '../../src/analysis/service';
+import { listPullRequests } from '../../src/analysis/aggregate';
+import { workspaceScope } from '../../src/db/scope';
+import { complexityDisplay } from '../../src/surfaces/pull-request-row';
 import { RateLimitTracker } from '../../src/github/rate-limit';
 import type { RestFile } from '../../src/github/rest';
-import type {
-  AiOutcome,
-  AiRequest,
-  AiTask,
-  AiProvider,
-} from '../../src/ai/provider';
+import type { AiOutcome, AiRequest, AiTask, AiProvider } from '../../src/ai/provider';
 import { affordablePrefix, periodElapsed, SpendMeter, usageCents } from '../../src/ai/spend';
 import {
   collectInsights,
@@ -54,11 +53,16 @@ const SCORED = {
 class FakeSyncProvider implements AiProvider {
   readonly name = 'fake';
   readonly model = 'fake-model';
+  readonly dispatch = 'sync' as const;
   seen: AiRequest[] = [];
 
   constructor(private readonly answer: (customId: string) => AiOutcome) {}
 
-  async run(_task: AiTask, requests: readonly AiRequest[], onItem: (o: AiOutcome) => Promise<void>) {
+  async run(
+    _task: AiTask,
+    requests: readonly AiRequest[],
+    onItem: (o: AiOutcome) => Promise<void>,
+  ) {
     for (const request of requests) {
       this.seen.push(request);
       await onItem(this.answer(request.customId));
@@ -67,10 +71,25 @@ class FakeSyncProvider implements AiProvider {
   }
 }
 
+/**
+ * Answers in place, and answers nothing — a synchronous pass killed after it dispatched. The claim
+ * it leaves behind is the only trace of it, which is exactly what the run TTL is for (design D14).
+ */
+class FakeAbandonedSyncProvider implements AiProvider {
+  readonly name = 'fake-abandoned';
+  readonly model = 'fake-model';
+  readonly dispatch = 'sync' as const;
+
+  async run(_task: AiTask, _requests: readonly AiRequest[]) {
+    return undefined;
+  }
+}
+
 /** Defer and return; results land later, or never. Exactly the shape D11 was written about. */
 class FakeBatchProvider implements AiProvider {
   readonly name = 'fake-batch';
   readonly model = 'fake-model';
+  readonly dispatch = 'batch' as const;
   submitted: AiRequest[][] = [];
   finished = false;
   outcomes: AiOutcome[] = [];
@@ -315,7 +334,7 @@ describe('the in-flight claim', () => {
     await generateInsights(db(), workspaceId, deps(new FakeBatchProvider()));
 
     await db().query('UPDATE pr_insights SET dispatched_at = $1', [
-      new Date(Date.now() - INSIGHT_RUN_TTL_MS - 60_000),
+      new Date(Date.now() - INSIGHT_RUN_TTL_MS.batch - 60_000),
     ]);
 
     // A batch that never returns must not strand its pull requests permanently.
@@ -331,6 +350,85 @@ describe('the in-flight claim', () => {
     );
     // The table's invariant is unchanged by the new status: a success has a value, a claim has none.
     expect(rows[0]).toEqual({ status: 'pending', complexity_score: null });
+  });
+});
+
+/**
+ * How long a claim is held is a property of the run that set it (design D14, spec: "The run time
+ * limit suits the kind of dispatch that set it").
+ *
+ * One 26-hour constant covered both kinds, sized for a batch provider's turnaround. A synchronous
+ * run cannot outlive the drain pass that dispatched it, so a killed one pinned its pull request at
+ * *Pending* — which renders no control — for a day: no result to see and no way to ask again.
+ */
+describe('the run TTL suits the dispatch that set it', () => {
+  /** Age every claim, without waiting. */
+  const age = (ms: number) =>
+    db().query('UPDATE pr_insights SET dispatched_at = $1', [new Date(Date.now() - ms)]);
+
+  it('reclaims an abandoned synchronous claim on the short horizon', async () => {
+    const { workspaceId, repositoryId, pullRequestIds } = await scenario();
+    // A run that claims and is then killed before delivering: the claim is what survives it.
+    await generateInsights(db(), workspaceId, deps(new FakeAbandonedSyncProvider()));
+    expect(await isClaimed(db(), workspaceId, pullRequestIds[0]!)).toBe(true);
+
+    await age(INSIGHT_RUN_TTL_MS.sync + 60_000);
+
+    // Eligible again, and the surface says so: nothing has been asked, and the control asks.
+    expect(await listEligible(db(), workspaceId)).toHaveLength(1);
+    expect(await isClaimed(db(), workspaceId, pullRequestIds[0]!)).toBe(false);
+    const [row] = await listPullRequests(
+      workspaceScope(db(), workspaceId),
+      { period: { start: BASE_TIME, end: at(24), label: 'a day' }, repositoryIds: [repositoryId] },
+      {},
+    );
+    expect(row!.insightStatus).toBeNull();
+    expect(complexityDisplay(row!, { canRequest: true })).toMatchObject({
+      kind: 'absent',
+      canAnalyze: true,
+    });
+  });
+
+  it('still holds a batch claim of exactly the same age', async () => {
+    const { workspaceId, pullRequestIds } = await scenario();
+    await generateInsights(db(), workspaceId, deps(new FakeBatchProvider()));
+
+    await age(INSIGHT_RUN_TTL_MS.sync + 60_000);
+
+    // The same hour that abandons a synchronous run is nothing to a provider allowed a day.
+    expect(await listEligible(db(), workspaceId)).toHaveLength(0);
+    expect(await isClaimed(db(), workspaceId, pullRequestIds[0]!)).toBe(true);
+  });
+
+  it('releases neither kind while its run can still deliver', async () => {
+    const sync = await scenario();
+    await generateInsights(db(), sync.workspaceId, deps(new FakeAbandonedSyncProvider()));
+    const batch = await scenario();
+    await generateInsights(db(), batch.workspaceId, deps(new FakeBatchProvider()));
+
+    // Just inside each horizon. This is the property `claim-window.ts` exists to protect, and the
+    // one a shortened TTL could break: a claim released while its run is alive gets the same pull
+    // request dispatched and billed twice.
+    await age(INSIGHT_RUN_TTL_MS.sync - 60_000);
+    expect(await listEligible(db(), sync.workspaceId)).toHaveLength(0);
+    expect(await isClaimed(db(), sync.workspaceId, sync.pullRequestIds[0]!)).toBe(true);
+
+    await age(INSIGHT_RUN_TTL_MS.batch - 60_000);
+    expect(await listEligible(db(), batch.workspaceId)).toHaveLength(0);
+    expect(await isClaimed(db(), batch.workspaceId, batch.pullRequestIds[0]!)).toBe(true);
+  });
+
+  it('reads a claim written before the kind was recorded on the long horizon', async () => {
+    const { workspaceId, pullRequestIds } = await scenario();
+    await generateInsights(db(), workspaceId, deps(new FakeAbandonedSyncProvider()));
+    await db().query(`UPDATE pr_insights SET dispatch_kind = NULL`);
+
+    await age(INSIGHT_RUN_TTL_MS.sync + 60_000);
+
+    // Being released late costs a wait; being released early costs a duplicate dispatch. A row that
+    // names no kind takes the safe horizon rather than a guess.
+    expect(await isClaimed(db(), workspaceId, pullRequestIds[0]!)).toBe(true);
+    expect(await listEligible(db(), workspaceId)).toHaveLength(0);
   });
 });
 
@@ -440,7 +538,7 @@ describe('asking for an insight again', () => {
 
     // The batch is abandoned. The claim expires, and what it was covering is still there.
     await db().query('UPDATE pr_insights SET dispatched_at = $1', [
-      new Date(Date.now() - INSIGHT_RUN_TTL_MS - 60_000),
+      new Date(Date.now() - INSIGHT_RUN_TTL_MS.batch - 60_000),
     ]);
 
     const row = await stored(workspaceId);

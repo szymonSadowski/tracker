@@ -719,15 +719,25 @@ td.absent {
   font-weight: 600;
 }
 
-/* The truncated one-line description on a list row. */
-.complexity-line {
-  display: inline-block;
-  max-width: 22rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  vertical-align: bottom;
+/*
+ * The insight description on a list row, in its own column (design D15).
+ *
+ * It wraps and the row grows. Its predecessor, `.complexity-line`, was one 22rem line with an
+ * ellipsis inside the complexity cell — right while the description was a hint attached to a band,
+ * and wrong once it became the part people read: the sentence had to be expanded to be read at all.
+ * Cells are already `vertical-align: top`, so a tall row leaves its one-word neighbours at the top
+ * rather than floating them in the middle.
+ */
+.insight-description {
+  margin: 0;
   font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+/* The score beside the band chip, which is what the disclosure expands on. */
+.complexity-score {
+  font-size: 0.8rem;
+  white-space: nowrap;
 }
 
 .complexity summary {
@@ -758,13 +768,26 @@ td.absent {
 }
 
 /*
- * The column is sized for the widest of the three states it must hold — a band chip with a
- * description, a pending word, and this control — so none of them wraps at the list's normal
- * widths. Without it the cell took whatever the other seven columns left over, which was less than
- * the button.
+ * The column is sized for the widest of the three states it must hold — a band chip with its score,
+ * a pending word, and the analyze control — so none of them wraps at the list's normal widths.
+ * Without it the cell took whatever the other columns left over, which was less than the button.
+ *
+ * Re-checked when the description moved out (design D15). The cell now holds *less* than the 9rem
+ * was sized for, and the constraint is unchanged because it was never the description that set it:
+ * "AI Analyze" on one line is what needs the width, and there are eight columns competing for it
+ * now rather than seven.
  */
 .complexity-column {
   min-width: 9rem;
+}
+
+/*
+ * The description's column takes a real share of the table rather than whatever is left after the
+ * other seven have taken theirs — a wrapped sentence in a 6rem column is a column of syllables.
+ */
+.insights-column {
+  min-width: 16rem;
+  width: 28%;
 }
 
 .analyze button {

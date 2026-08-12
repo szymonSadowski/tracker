@@ -365,8 +365,14 @@ export async function listPullRequests(
                               AND i.status = 'insighted'
                               AND i.complexity_band = $${params.length})`;
   }
-  params.push(reclaimBefore(options.now));
-  const claimTtlParam = `$${params.length}`;
+  // Two horizons, one per dispatch kind, chosen per row by the kind stored on the claim (design
+  // D14). A synchronous run cannot outlive the pass that dispatched it, so its claim expires in an
+  // hour; a batch's keeps the day it may legitimately need.
+  const horizons = reclaimBefore(options.now);
+  params.push(horizons.sync);
+  const syncTtlParam = `$${params.length}`;
+  params.push(horizons.batch);
+  const claimTtlParam = { sync: syncTtlParam, batch: `$${params.length}` };
   params.push(options.limit ?? 200);
   const limitParam = `$${params.length}`;
 

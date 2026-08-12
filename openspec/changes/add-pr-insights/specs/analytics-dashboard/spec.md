@@ -2,14 +2,23 @@
 
 ### Requirement: The pull request list presents complexity at a glance
 
-The system SHALL present, on each pull request entry in the list, its complexity band and a
-truncated form of its description, and SHALL let a viewer filter the list by complexity band. An
-entry with no insight SHALL show its complexity and description as unavailable.
+The system SHALL present, on each pull request entry in the list, its complexity band and its
+description, and SHALL let a viewer filter the list by complexity band. The band and the description
+SHALL occupy separate columns, and the description SHALL be shown in full — wrapped across as many
+lines as it needs, with the entry growing to contain it — rather than truncated to a preview that
+has to be expanded to be read. An entry with no insight SHALL show its complexity and description as
+unavailable.
 
 #### Scenario: A viewer scans the pull request list
 
 - **WHEN** a viewer opens the pull request list for a period in which insights exist
-- **THEN** each entry shows its complexity band and a truncated one-line description
+- **THEN** each entry shows its complexity band in one column and its description in another
+- **AND** the description is legible in full without the viewer expanding anything
+
+#### Scenario: A description is longer than one line
+
+- **WHEN** an entry's description does not fit the width available to it
+- **THEN** it wraps and the entry grows taller, rather than being cut off with an ellipsis
 
 #### Scenario: An entry has no insight
 
@@ -34,6 +43,19 @@ entry with no insight SHALL show its complexity and description as unavailable.
 - **WHEN** a workspace has insights turned off, or no model provider is configured
 - **THEN** the list states which of the two applies and how to resolve it
 - **AND** every other column and filter continues to work
+
+#### Scenario: Insights are configured and on but nothing has succeeded
+
+- **WHEN** a workspace has insights on and a provider configured, every attempt so far has failed,
+  and nothing is outstanding
+- **THEN** the list says so and points at the failed entries, which each carry their own reason
+- **AND** it does not assert a provider fault, which nothing has established
+
+#### Scenario: The same state is described identically wherever it appears
+
+- **WHEN** the same insight availability is presented on the pull request list, in workspace
+  settings, and on the complexity distribution
+- **THEN** each names that state consistently, rather than each surface wording it independently
 
 ### Requirement: A viewer can request analysis of a pull request from the list
 
@@ -118,6 +140,42 @@ describing all of them.
 
 - **WHEN** some merged pull requests in a bucket have no insight
 - **THEN** the distribution is computed over the pull requests that do
+
+### Requirement: Complexity is presented as a trend over time
+
+The system SHALL present the mean complexity score of merged pull requests per period bucket, as a
+series, on both the personal view and the team view. Because insights are generated on request
+rather than swept, the trend describes the pull requests someone chose to analyze; every presentation
+of it SHALL state how many of the bucket's merged pull requests the mean was computed over. A bucket
+with no analyzed pull request SHALL be absent from the series rather than being reported as zero.
+
+This requirement is in addition to the complexity distribution, which is unchanged and stays where
+it is: the distribution answers what mix of work a period contained, and the trend answers whether
+the work is getting harder.
+
+#### Scenario: A viewer opens the personal view
+
+- **WHEN** a viewer opens their own work over a period in which some of their merged pull requests
+  have insights
+- **THEN** they see mean complexity per bucket as a trend
+- **AND** they see how many of each bucket's merged pull requests it was computed over
+
+#### Scenario: A viewer opens the team view
+
+- **WHEN** a viewer opens a team's work over the same kind of period
+- **THEN** the same trend is presented for that team, alongside the complexity distribution
+
+#### Scenario: A bucket has no analyzed pull request
+
+- **WHEN** no merged pull request in a bucket carries an insight
+- **THEN** that bucket has no point in the trend rather than a point at zero
+- **AND** the gap is not drawn as a fall to the bottom of the scale
+
+#### Scenario: A bucket was barely analyzed
+
+- **WHEN** a bucket's mean is computed over a small fraction of its merged pull requests
+- **THEN** the count it was computed over is shown, so the point is not read as describing all of
+  that bucket's work
 - **AND** the bucket reports how many have none
 
 #### Scenario: Most of a bucket has no insight

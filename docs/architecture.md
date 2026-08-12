@@ -274,9 +274,21 @@ score to say *pending*, so asking again destroyed the insight it was meant to re
 run clears the timestamp, so a row can be both delivered and claimed: an insight on screen with a
 re-analysis outstanding.
 
-The claim is held for `RUN_TTL_MS` (26 hours — longer than a batch's advertised 24, because
-reclaiming early dispatches and bills the same pull request twice), after which the run that took it
-is gone and the pull request is free. **Expiry is a read-model rule as much as an eligibility one.**
+**How long it is held is a property of the kind of run that set it**, stored on the claim as
+`dispatch_kind`. A deferred run keeps `BATCH_RUN_TTL_MS` (26 hours — longer than a batch's advertised
+24, because reclaiming early dispatches and bills the same pull request twice); a provider that
+answers in place keeps `SYNC_RUN_TTL_MS` (one hour, which covers a full chunk at the transport's own
+timeout and retry bounds and cannot outlive the drain pass that dispatched it). One constant for
+both was correct until *when a provider answers* became part of its identity: a synchronous run
+killed mid-flight then pinned its pull request at *Pending* — which renders no control — for a day.
+
+The kind is stored rather than read from the configured provider when a claim is evaluated, because
+a deployment that switches `AI_PROVIDER` while claims are outstanding would otherwise judge a live
+batch claim on the synchronous horizon. A claim written before the column existed names no kind and
+takes the long horizon: released late costs a wait, released early costs a duplicate dispatch.
+
+After its horizon the run that took the claim is gone and the pull request is free. **Expiry is a
+read-model rule as much as an eligibility one.**
 Three places need it — eligibility, idempotency, and display — and they must agree, so the duration
 and the two SQL fragments live in one module, `src/db/claim-window.ts`, imported by all three.
 `src/analysis` reads them from there rather than from `src/ai/`, which it may not import at all (the

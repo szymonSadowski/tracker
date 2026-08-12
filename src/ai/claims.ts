@@ -23,7 +23,8 @@
  *     one, and against the claim otherwise — never on the floor.
  */
 import 'server-only';
-import { RUN_TTL_MS } from '../db/claim-window';
+import { claimCutoff, reclaimBefore as horizonsBefore } from '../db/claim-window';
+import type { DispatchKind } from '../db/claim-window';
 import type { Queryable } from '../db/driver';
 import type { AiFeature } from './provider';
 
@@ -32,11 +33,20 @@ import type { AiFeature } from './provider';
  *
  * It is the same rule for the write side, eligibility, and the read surfaces — and the read
  * surfaces are in `src/analysis`, which must not import this module because this module is behind
- * the credential boundary (design D10). Sized for the batch path either way: Anthropic Message
- * Batches are documented to complete within 24 hours, so anything older has not been collected and
- * is not going to be.
+ * the credential boundary (design D10). There are two horizons, one per dispatch kind, and which
+ * applies to a row is stored on the row (design D14).
  */
-export { observedStatus, reclaimBefore, unclaimedClause, RUN_TTL_MS } from '../db/claim-window';
+export {
+  claimCutoff,
+  observedStatus,
+  reclaimBefore,
+  unclaimedClause,
+  BATCH_RUN_TTL_MS,
+  SYNC_RUN_TTL_MS,
+  type ClaimHorizonParams,
+  type ClaimHorizons,
+  type DispatchKind,
+} from '../db/claim-window';
 
 interface ClaimTable {
   name: string;
@@ -102,6 +112,12 @@ export async function claimForRun(
   runId: string,
   version: string,
   inputs: readonly ClaimInput[],
+  /**
+   * Which kind of run this is, stored so the claim's expiry horizon describes the run that exists
+   * rather than the provider that happens to be configured when the claim is next read (design
+   * D14). Comes from the provider being dispatched to, which is the only place that knows.
+   */
+  dispatch: DispatchKind,
 ): Promise<void> {
   const table = TABLES[feature];
   // `delivered` is the row as it stands, before this claim touches it.
@@ -121,17 +137,18 @@ export async function claimForRun(
     await db.query(
       `INSERT INTO ${table.name}
          (workspace_id, pull_request_id, status, content_hash, ${table.versionColumn}, run_id,
-          dispatched_at)
-       VALUES ($1,$2,'pending',$3,$4,$5, now())
+          dispatched_at, dispatch_kind)
+       VALUES ($1,$2,'pending',$3,$4,$5, now(), $6)
        ON CONFLICT (workspace_id, pull_request_id) DO UPDATE
          SET ${resets},
              content_hash = EXCLUDED.content_hash,
              ${table.versionColumn} = EXCLUDED.${table.versionColumn},
              run_id = EXCLUDED.run_id,
              dispatched_at = EXCLUDED.dispatched_at,
+             dispatch_kind = EXCLUDED.dispatch_kind,
              updated_at = now()
          WHERE ${table.name}.human_corrected = false`,
-      [workspaceId, input.pullRequestId, input.contentHash, version, runId],
+      [workspaceId, input.pullRequestId, input.contentHash, version, runId, dispatch],
     );
   }
 }
@@ -144,13 +161,17 @@ export async function isClaimed(
   pullRequestId: string,
   now: Date = new Date(),
 ): Promise<boolean> {
+  const horizons = horizonsBefore(now);
   const { rows } = await db.query<{ claimed: boolean }>(
     // The timestamp is the claim. A row showing an insight with a re-analysis outstanding is
     // claimed just as firmly as an empty one, and asking again would pay for the same work twice.
-    `SELECT true AS claimed FROM ${TABLES[feature].name}
-      WHERE workspace_id = $1 AND pull_request_id = $2
-        AND dispatched_at IS NOT NULL AND dispatched_at >= $3`,
-    [workspaceId, pullRequestId, new Date(now.getTime() - RUN_TTL_MS)],
+    // Which horizon applies is the row's own, so a synchronous run abandoned an hour ago no longer
+    // collapses a fresh request into a claim nothing is working on (design D14).
+    `SELECT true AS claimed FROM ${TABLES[feature].name} c
+      WHERE c.workspace_id = $1 AND c.pull_request_id = $2
+        AND c.dispatched_at IS NOT NULL
+        AND c.dispatched_at >= ${claimCutoff('c', { sync: '$3', batch: '$4' })}`,
+    [workspaceId, pullRequestId, horizons.sync, horizons.batch],
   );
   return rows.length > 0;
 }

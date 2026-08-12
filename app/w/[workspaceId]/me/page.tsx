@@ -32,12 +32,19 @@ import { GranularitySelector } from '@/ui/charts';
 import {
   ChurnChart,
   CommitActivityChart,
+  ComplexityTrendChart,
   CumulativeThroughputChart,
   CycleTimePhaseChart,
   DistributionView,
   ThroughputChart,
 } from '@/ui/metric-charts';
-import { mergeEventSeries, metricDistribution, metricSeries } from '@/analysis/series';
+import {
+  complexityTrendSeries,
+  mergeEventSeries,
+  metricDistribution,
+  metricSeries,
+} from '@/analysis/series';
+import { insightState } from '@/insights/store';
 import { loadMetricSettings } from '@/analysis/settings';
 import { coverageStart, listCoverage } from '@/repositories/coverage';
 
@@ -110,12 +117,14 @@ export default async function PersonalPage({
   // The same rollup layer the team view reads, scoped to one contributor: their own values, with
   // no comparison set (design.md D10). Independent reads go together (design.md D2); the series
   // and the distribution wait only because they need the settings.
-  const [current, earlier, pullRequests, settings, coverageRecords] = await Promise.all([
+  const [current, earlier, pullRequests, settings, coverageRecords, insights] = await Promise.all([
     teamMetrics(scope, filter),
     teamMetrics(scope, { ...filter, period: previousPeriod(period) }),
     listPullRequests(scope, filter, { limit: 50 }),
     loadMetricSettings(db(), workspaceId),
     listCoverage(db(), workspaceId, { repositoryIds: access.visibleRepositoryIds }),
+    // Stored counts and configuration. Rendering this page triggers no generation (design D1).
+    insightState(db(), workspaceId),
   ]);
   const granularity = view.granularity;
   const churnAbsolute = view.churnAbsolute;
@@ -123,22 +132,28 @@ export default async function PersonalPage({
     coverageRecords.filter((record) => record.dataClass === 'file_diffs'),
     access.visibleRepositoryIds,
   );
-  const [buckets, churnBuckets, sizeDistribution, mergeEvents] = await Promise.all([
-    metricSeries(scope, filter, {
-      granularity,
-      settings,
-      coverageStart: status.coverageStart,
-    }),
-    // Churn coverage lags pull request coverage while the file fill-in runs, as on the team view.
-    metricSeries(scope, filter, {
-      granularity,
-      settings,
-      coverageStart: churnCoverage.start,
-    }),
-    metricDistribution(scope, filter, { metric: 'size', settings }),
-    // The same merges the tile counts, as individual events rather than bucket totals.
-    mergeEventSeries(scope, filter, { settings, coverageStart: status.coverageStart }),
-  ]);
+  const [buckets, churnBuckets, sizeDistribution, mergeEvents, complexityTrend] = await Promise.all(
+    [
+      metricSeries(scope, filter, {
+        granularity,
+        settings,
+        coverageStart: status.coverageStart,
+      }),
+      // Churn coverage lags pull request coverage while the file fill-in runs, as on the team view.
+      metricSeries(scope, filter, {
+        granularity,
+        settings,
+        coverageStart: churnCoverage.start,
+      }),
+      metricDistribution(scope, filter, { metric: 'size', settings }),
+      // The same merges the tile counts, as individual events rather than bucket totals.
+      mergeEventSeries(scope, filter, { settings, coverageStart: status.coverageStart }),
+      // Scoped to this contributor, like every other series here: their own work, no comparison set.
+      insights.availability === 'running'
+        ? complexityTrendSeries(scope, filter, { granularity, settings })
+        : Promise.resolve([]),
+    ],
+  );
 
   const mergedTrend = trend(current.mergedCount, earlier.mergedCount);
   const cycleTrend = trend(current.cycleTime.median, earlier.cycleTime.median);
@@ -148,10 +163,10 @@ export default async function PersonalPage({
       <h1>My work</h1>
       <p className="muted">Signed in as {session.user.login}</p>
       <PeriodSelector
-          days={days}
-          options={PERIOD_OPTIONS}
-          hrefFor={(option) => view.href({ days: option })}
-        />
+        days={days}
+        options={PERIOD_OPTIONS}
+        hrefFor={(option) => view.href({ days: option })}
+      />
       <CoverageNotice {...coverage} />
 
       <div className="cards">
@@ -210,6 +225,17 @@ export default async function PersonalPage({
           toggleHref={view.href({ churn: churnAbsolute ? 'shares' : 'lines' })}
         />
         <CommitActivityChart buckets={buckets} filterNote="Your commits on default branches." />
+        {/*
+         * Complexity over your own merged pull requests (design D16). A fact about the work, which
+         * a person is as entitled to about their own as a team is about theirs — and stated over
+         * its denominator, because analysis is requested rather than swept, so the mean covers the
+         * pull requests somebody chose to analyze and never claims to cover the rest.
+         */}
+        <ComplexityTrendChart
+          buckets={complexityTrend}
+          availability={insights.availability}
+          drillThrough={drillThrough}
+        />
         <DistributionView
           title="Your pull request size"
           description="Lines changed per merged pull request."

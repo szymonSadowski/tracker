@@ -20,8 +20,10 @@ import {
 } from './charts';
 import { formatCount, formatDuration, formatNumber, UNAVAILABLE } from './format';
 import type { BenchmarkAssignment } from '../analysis/benchmarks';
+import { availabilityDescription, type AiAvailability } from '../surfaces/ai-availability';
 import type {
   ComplexityBucket,
+  ComplexityTrendBucket,
   ContributorThroughput,
   Histogram,
   MergeEventSeries,
@@ -502,7 +504,7 @@ export function ComplexityView({
   settingsHref,
 }: {
   buckets: readonly ComplexityBucket[];
-  availability: 'off' | 'unconfigured' | 'misconfigured' | 'unavailable' | 'running';
+  availability: AiAvailability;
   drillThrough?: string;
   settingsHref?: string;
 }) {
@@ -510,15 +512,10 @@ export function ComplexityView({
     return (
       <div className="chart">
         <p className="chart-title">Complexity</p>
+        {/* The same sentence the list and settings show for this state (design D13). */}
         <p className="muted">
-          {availability === 'unconfigured'
-            ? 'No model provider is configured for this deployment, so complexity is unavailable.'
-            : availability === 'misconfigured'
-              ? 'The model provider is configured incorrectly, so complexity is unavailable.'
-              : availability === 'off'
-                ? 'Insights are off for this workspace, so complexity is unavailable.'
-                : 'Every analysis attempted so far has failed, so complexity is unavailable. The reason is on each pull request that failed.'}{' '}
-          Every other metric on this page is unaffected.{' '}
+          {availabilityDescription(availability, 'insights')} Complexity is unavailable; every other
+          metric on this page is unaffected.{' '}
           {availability === 'off' && settingsHref ? (
             <a href={settingsHref}>Turn insights on in settings</a>
           ) : null}
@@ -604,6 +601,101 @@ export function ComplexityView({
               <td>{bucket.label}</td>
               <td className="numeric">{bucket.insighted}</td>
               <td className="numeric">{bucket.insighted + bucket.withoutInsight}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
+/**
+ * Complexity as a trend (spec: analytics-dashboard "Complexity is presented as a trend over time",
+ * design D16).
+ *
+ * Rendered on both the personal view and the team view, and *alongside* the distribution rather
+ * than instead of it: the share chart says what mix of work a period contained, this says whether
+ * the work is getting harder.
+ *
+ * The denominator is the whole reason this needs care. Insights are requested rather than swept
+ * (design D12), so a mean over the analyzed pull requests is a mean over a set somebody chose. So
+ * the count travels with the chart, and a bucket with nothing analyzed is a gap in the line — the
+ * `null` goes through to `LineChart`, which breaks the path rather than dropping to the axis, where
+ * it would read as an easy week.
+ */
+export function ComplexityTrendChart({
+  buckets,
+  availability,
+  drillThrough,
+}: {
+  buckets: readonly ComplexityTrendBucket[];
+  availability: AiAvailability;
+  drillThrough?: string;
+}) {
+  if (availability !== 'running') {
+    return (
+      <div className="chart">
+        <p className="chart-title">Complexity trend</p>
+        {/* The same sentence every other surface shows for this state (design D13). */}
+        <p className="muted">
+          {availabilityDescription(availability, 'insights')} The complexity trend is unavailable;
+          every other metric on this page is unaffected.
+        </p>
+      </div>
+    );
+  }
+
+  const analyzed = buckets.reduce((sum, bucket) => sum + bucket.analyzed, 0);
+  const total = buckets.reduce((sum, bucket) => sum + bucket.analyzed + bucket.withoutInsight, 0);
+
+  return (
+    <>
+      <LineChart
+        title="Complexity trend"
+        description="Mean complexity score (1–5) of the merged pull requests someone asked to analyze."
+        series={[
+          {
+            name: 'Mean complexity',
+            points: buckets.map((bucket) => ({
+              label: bucket.label,
+              value: bucket.meanScore,
+              href: drillThrough ? bucketHref(drillThrough, bucket) : undefined,
+            })),
+          },
+        ]}
+        format={(value) => (value === null ? UNAVAILABLE : formatNumber(value, 1))}
+        note={
+          <>
+            {analyzed} of {total} merged pull request(s) in this period analyzed. A bucket with none
+            has no point rather than a point at zero. A generated summary of each change, not review
+            feedback.
+          </>
+        }
+      />
+      {/*
+        The denominator per bucket, not only in aggregate: a mean over two of forty pull requests
+        plots exactly like a mean over forty of forty, and only this tells them apart (spec: "A
+        bucket was barely analyzed").
+      */}
+      <table className="chart-sample">
+        <caption>Analyzed per bucket</caption>
+        <thead>
+          <tr>
+            <th>Bucket</th>
+            <th className="numeric">Mean</th>
+            <th className="numeric">Analyzed</th>
+            <th className="numeric">Merged</th>
+          </tr>
+        </thead>
+        <tbody>
+          {buckets.map((bucket) => (
+            <tr key={bucket.label}>
+              <td>{bucket.label}</td>
+              <td className="numeric">
+                {bucket.meanScore === null ? UNAVAILABLE : formatNumber(bucket.meanScore, 1)}
+              </td>
+              <td className="numeric">{bucket.analyzed}</td>
+              <td className="numeric">{bucket.analyzed + bucket.withoutInsight}</td>
             </tr>
           ))}
         </tbody>

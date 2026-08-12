@@ -257,6 +257,11 @@ priority than classification and lower than ingestion, and SHALL expose how many
 insights, are in flight, and have failed, together with the current revision. Recorded spend SHALL
 reflect work the provider delivered, not work dispatched to it.
 
+Where the system reports that insights are unavailable for a workspace, that report SHALL be
+derived from what is outstanding as well as from what has failed. A workspace with analyses in
+flight SHALL NOT be reported as unavailable, however many earlier attempts failed, and SHALL NOT be
+described in terms of a provider fault that nothing has established.
+
 #### Scenario: A set of requested pull requests is processed
 
 - **WHEN** several pull requests have been requested for analysis
@@ -289,6 +294,17 @@ reflect work the provider delivered, not work dispatched to it.
   control that requests one
 - **AND** no spend is recorded for the run that delivered nothing
 
+#### Scenario: The run time limit suits the kind of dispatch that set it
+
+- **WHEN** a run is dispatched by a provider that answers in place, and it is abandoned before
+  delivering
+- **THEN** its claim is reclaimed on a horizon sized to how long such a run can take, not to a batch
+  provider's turnaround
+- **AND** a run dispatched by a provider that answers later keeps a horizon that clears that
+  provider's advertised turnaround
+- **AND** neither horizon releases a claim while the run that holds it can still deliver, so no pull
+  request is dispatched or billed twice
+
 #### Scenario: Recorded spend is compared against what the provider reports
 
 - **WHEN** the provider reports the usage a completed request consumed
@@ -300,6 +316,19 @@ reflect work the provider delivered, not work dispatched to it.
 - **WHEN** a workspace's spend period ends
 - **THEN** its recorded consumption for the new period starts from nothing
 - **AND** a workspace paused only by the previous period's bound can generate insights again
+
+#### Scenario: Attempts have failed while others are outstanding
+
+- **WHEN** a workspace has failed attempts, no insight yet, and analyses still in flight
+- **THEN** it is reported as having work outstanding rather than as unavailable
+- **AND** the control that requests analysis stays available on the pull requests without one
+
+#### Scenario: Every attempt has failed and nothing is outstanding
+
+- **WHEN** a workspace has failed attempts, no insight, and nothing in flight
+- **THEN** it is reported as unavailable, stating that the reason for each failure is on the pull
+  request that failed
+- **AND** the report does not attribute the state to a provider fault, which nothing has established
 
 #### Scenario: An owner inspects insight state
 

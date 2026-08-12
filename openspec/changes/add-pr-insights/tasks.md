@@ -394,6 +394,112 @@ that assumption stopped being true when D12 made insights a thing people ask for
       rows that failed
 - [x] 11.7 Update `.env.example`, `docs/architecture.md`, and `docs/deploy.md`: the four identities,
       which answer in place, and why a synchronous one is the default advice
-- [ ] 11.8 Point the deployment at `AI_PROVIDER=openai` with `AI_API_KEY` and `AI_MODEL`, click
-      `AI Analyze` on one pull request, and read the result — this is 7.4, 9.9, and 10.4, and it is
-      still the thing that has never been observed
+- [x] 11.8 Point the deployment at a synchronous provider, click `AI Analyze` on one pull request,
+      and read the result — this is 7.4, 9.9, and 10.4, and it is the thing that had never been
+      observed. **Observed on 2026-08-12**: #26 went from *Queued* to a `high` band with a
+      description, on `claude-sonnet-5` answering in place. The shape 11.1–11.5 changed was the last
+      structural thing wrong. Everything section 12 covers was found on this screen, while it worked
+
+## 12. What the working screen showed
+
+*Added on 2026-08-12, from 11.8. The delivery succeeded and the surface reporting it was wrong in
+three independent ways, none of which a passing pipeline hides — one of them is only visible while
+the pipeline works, because it is the claim that the pipeline does not.*
+
+- [x] 12.1 Derive insight availability from what is outstanding, not only from what has failed
+      (design D13). `insightState` reads `failed > 0 && insighted === 0` and never consults
+      `pending`, two lines above it — so one failure over four analyses in flight declared total
+      failure while those four were running. `unavailable` now requires that nothing is owed;
+      work in flight is its own state
+- [x] 12.2 The same correction in `classification/store.ts`'s `availabilityOf`, which carries the
+      identical shape. Not a sweep for consistency: the two features report side by side in
+      settings, and fixing one leaves the pair contradicting each other on the same page
+- [x] 12.3 Delete the provider-liveness wording from workspace settings — *"Configured and on, but
+      the provider is not responding"* — which `pulls/page.tsx` already documents as a claim nothing
+      checks. **The scope-down was reversed**: this was to be the one string, with consolidation
+      left for whoever next touched those surfaces. But 12.4 asks for a test that the description
+      has one source, and the spec requires that the same state be described identically on the
+      list, in settings, and on the chart — neither is satisfiable while three surfaces each word
+      the union. `src/surfaces/ai-availability.ts` now holds one derivation and one description per
+      state per feature, and all three render what it returns
+- [x] 12.4 Tests for 12.1–12.3: a workspace with failures *and* pending reporting as outstanding
+      rather than unavailable; the same workspace with nothing pending reporting as unavailable;
+      both features agreeing; the availability description having one source. The regression to
+      guard is a boolean pair that was never wrong about its own inputs, so a test that fixes
+      `pending: 0` passes on the bug — vary `pending`, and assert against the rendered surface
+- [x] 12.5 Make the run TTL a property of the dispatch kind (design D14). `RUN_TTL_MS` splits into
+      `BATCH_RUN_TTL_MS` (26 hours, unchanged) and `SYNC_RUN_TTL_MS` (one hour). **One hour rather
+      than the three minutes D14 estimates**: that figure is per *item*, and a claim covers a whole
+      chunk — 25 requests, four at a time, each allowed a 60s timeout across four attempts, is about
+      half an hour at the transport's own bounds, and a shorter horizon would release a live run.
+      It is also longer than the 300s after which a vanished worker's job is re-run, so the re-run
+      still finds the claim rather than dispatching alongside it. `reclaimBefore` returns both
+      horizons and `unclaimedClause`/`observedStatus`/`claimCutoff` take them; the callers are
+      `src/ai/claims.ts`, `insights/store.ts`, `classification/store.ts`, and `analysis/aggregate.ts`
+- [x] 12.6 Decide, with 12.5, whether the dispatch kind is stored per claim or read from the
+      configured provider at claim-evaluation time. **Settled: stored**, migration
+      `0022_dispatch_kind.sql`. Two reasons, and the first is decisive — reading it judges a live
+      batch claim on the synchronous horizon the moment a deployment switches `AI_PROVIDER` with
+      claims outstanding, which dispatches and bills the same pull request twice, breaking the one
+      property 12.7 exists to protect. The second: `src/analysis` must not import `src/ai/*`, so a
+      column is readable where a provider lookup is not. A pre-existing claim names no kind and is
+      read on the long horizon
+- [x] 12.7 Tests for 12.5: a synchronous claim abandoned and reclaimed on the short horizon, with
+      the row returning to *awaiting a request* and offering the control; a batch claim of the same
+      age still held; neither horizon releasing a claim whose run can still deliver. The last is the
+      property `claim-window.ts` was written to protect and the one a shortened TTL could break
+- [ ] 12.8 Read the stored `failure_reason` on the one failed row. Everything above is present
+      whatever it says, which is why it is last and not first — but if it names a systematic
+      provider or configuration fault, that is its own change
+
+## 13. Reading the insight, and complexity over time
+
+*Added on 2026-08-12, from the same working screen as section 12. Once a row finally carried a real
+description, the description could not be read: it is a sentence rendered inside a cell sized for a
+chip. And with the pipeline delivering, the question the charts do not answer became the obvious
+one — the distribution says what mix of work a period was, and nobody was asking that.*
+
+- [x] 13.1 Split the description out of the complexity cell into its own **Insights** column (design
+      D15). Complexity keeps the band chip and the `<details>` expansion — score, rationale,
+      partial-view note, owner override, analyze control — because those qualify the band. One
+      expansion per row; the disclosure does not move and is not duplicated
+- [x] 13.2 Wrap the description instead of truncating it, and let the row grow. `.complexity-line`
+      is deleted; `.insight-description` wraps and the row grows to contain it. Top alignment needed
+      no change — `th, td` already carry `vertical-align: top`, so a tall row was never going to
+      centre its neighbours
+- [x] 13.3 Re-check `.complexity-column`'s `min-width: 9rem`. Kept: the description was never what
+      set it — "AI Analyze" on one line is — and the cell now holds less than the 9rem was sized
+      for. `.insights-column` takes `min-width: 16rem; width: 28%` so the sentence gets a real share
+      rather than whatever the other seven leave
+- [x] 13.4 Tests for 13.1–13.3: a long description present in full on the row rather than requiring
+      the expansion; the band and the description in different columns; the three non-insight states
+      (queued, pending, absent-with-control) still rendering correctly now that the cell holds less.
+      **This also closes 9.8's open note**: both cells moved out of the page into
+      `src/ui/insight-cells.tsx`, taking their server actions as props, so the markup itself is
+      rendered rather than the page source matched against a regular expression
+- [x] 13.5 Add a complexity trend series: mean complexity score per bucket over merged pull
+      requests, modelled on `complexitySeries` (design D16). **A bucket with nothing analyzed has no
+      mean** — absent, matching how that function already returns `shares: null` rather than zeros —
+      and the count it was computed over travels with each bucket, as `withoutInsight` already does
+- [x] 13.6 Render it on the team view and the personal view, stating the denominator beneath it the
+      way the distribution already does. This resolves the open question about which view the
+      complexity charts belong on: both, and by adding a chart rather than moving one — the
+      distribution stays exactly where it is
+- [x] 13.7 Tests for 13.5–13.6: a bucket with no analyzed pull request absent from the series and
+      drawn as a gap rather than a fall to zero; the denominator present on both views; the mean
+      matching a hand-computed value over a known fixture. The gap-not-zero case is the one that
+      silently reads as "easy work this week" if it regresses
+- [x] 13.8 Write `docs/ai-pipeline.md`: how a complexity insight is actually produced, end to end —
+      the request that starts it (D12), the claim that makes it idempotent (D11), the diff fetched
+      and never stored (D7), the provider identities and which answer in place (11.2), the schema
+      constraint (R1), the band derived rather than returned (D6), the ledger charged on delivery
+      (D11), and what each state on the row means. The reasoning is spread across a dozen design
+      decisions and section headings in this change; there is no single place to read it, which is
+      most of why section 12's three defects took a log dump to tell apart
+
+*Not in this change: recording and surfacing when execution last ran. The diagnosis above needed
+the hosting platform's logs to establish that `/api/jobs/drain` had fired once in thirty minutes,
+and a deployment with no periodic trigger stays intermittently alive on request-driven nudges
+rather than failing visibly — which reads, on this feature's surface, like a provider failing. That
+is worth making visible, and it is schema plus a surface plus docs to report a condition whose fix
+is configuring the trigger. Deferred to its own change; see Open Questions in design.md.*
