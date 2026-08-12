@@ -517,7 +517,7 @@ export function ComplexityView({
               ? 'The model provider is configured incorrectly, so complexity is unavailable.'
               : availability === 'off'
                 ? 'Insights are off for this workspace, so complexity is unavailable.'
-                : 'The model provider is not responding, so complexity is unavailable.'}{' '}
+                : 'Every analysis attempted so far has failed, so complexity is unavailable. The reason is on each pull request that failed.'}{' '}
           Every other metric on this page is unaffected.{' '}
           {availability === 'off' && settingsHref ? (
             <a href={settingsHref}>Turn insights on in settings</a>

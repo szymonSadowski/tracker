@@ -10,8 +10,24 @@ that an absent or unhealthy provider is a named, visible state instead of a fail
 
 The system SHALL determine which model provider AI features use from configuration, not from code.
 Configuration SHALL carry, at minimum, the provider identity, an endpoint, a credential, and a
-default model. The system SHALL support an OpenAI-compatible chat completions provider and an
-Anthropic provider.
+default model. The system SHALL support an OpenAI provider, an Anthropic provider, an
+OpenAI-compatible gateway, and a batching Anthropic provider. A provider identity SHALL determine
+whether results arrive within the job that dispatched them or later, and that difference SHALL be
+stated by the identity rather than inferred.
+
+#### Scenario: A deployment changes provider
+
+- **WHEN** the configured provider identity is changed from one synchronous provider to another
+- **THEN** every AI feature issues its requests to the new provider using its model
+- **AND** no feature code changes, and no stored result is altered by the switch beyond becoming
+  stale in the ordinary way that a model change makes it stale
+
+#### Scenario: A provider is selected for when it answers
+
+- **WHEN** a deployment selects the batching Anthropic identity
+- **THEN** requests are accepted and answered after the batch completes
+- **AND** selecting the non-batching Anthropic identity issues the same requests to the same model
+  and answers within the dispatching job
 
 #### Scenario: An OpenAI-compatible provider is configured
 

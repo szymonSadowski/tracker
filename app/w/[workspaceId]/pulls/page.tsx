@@ -404,7 +404,14 @@ export default async function PullRequestsPage({
               ? 'Complexity is unavailable: the model provider is configured incorrectly. Every other column and filter is unaffected.'
               : insights.availability === 'off'
                 ? 'Complexity is unavailable: insights are turned off for this workspace. A workspace owner can turn them on in settings.'
-                : 'Complexity is unavailable: the model provider is not responding. Insights will resume on a later run.'}
+                : /*
+                     Not "the provider is not responding", which nothing here checked, and not
+                     "insights will resume on a later run", which stopped being true when the sweep
+                     was removed: nothing is coming for a pull request nobody has asked about
+                     (design D12). What this state actually is: every attempt so far has failed, the
+                     reason is stored on each row that failed, and the way forward is to ask again.
+                   */
+                  'Complexity is unavailable: every analysis attempted so far has failed. Each pull request that failed carries its reason; the analyze control asks again.'}
         </p>
       )}
 

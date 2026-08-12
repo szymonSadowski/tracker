@@ -349,3 +349,51 @@ place and not in the other that needs it.*
       surviving dispatch (claim written, job left the queue) and lapsing when a job is given up on
 - [ ] 10.4 Retry 9.9 once 10.1 and 10.2 land — the hand-check of a delivered insight is still what
       7.4 and 9.9 have never reached
+
+## 11. Answering inside the job
+
+*Added on 2026-08-12, after 10.1 and 10.2 shipped and the list still showed no complexity on any
+row. Both fixes were real and neither was the last one: with the poll chain repaired and the request
+visible, a click on `AI_PROVIDER=anthropic` still submits a batch and waits for a poll chain driven
+by a drain the deployment runs every 45–85 minutes. Nothing was broken — the shape was wrong. A
+member watching a row is latency-sensitive, which is the one assumption the batch adapter was
+written against ("both AI features are entirely latency-insensitive", `src/ai/anthropic.ts`), and
+that assumption stopped being true when D12 made insights a thing people ask for.*
+
+- [x] 11.1 Add the Vercel AI SDK (`ai`, `@ai-sdk/openai`, `@ai-sdk/anthropic`,
+      `@ai-sdk/openai-compatible`) and `src/ai/sdk.ts`: one synchronous adapter over
+      `generateObject`, implementing the existing seam unchanged — `run` returns `undefined`, no
+      `resume`, one `AiOutcome` per item through `onItem` as it lands
+- [x] 11.2 Four provider identities: `openai`, `anthropic`, `openai-compatible` through the SDK, and
+      `anthropic-batch` for the existing batch adapter. *When it answers* is part of the identity
+      rather than a hidden mode — half price and a day of latency is a choice a deployment makes on
+      purpose. `AI_PROVIDER=anthropic` therefore changes meaning: same vendor and model, answering in
+      place. Spec "The model provider is selected by configuration" amended
+- [x] 11.3 Render the schema into the instruction block on `openai-compatible` (design R1, kept).
+      **Found by probing the wire rather than by reading**: the SDK sends an arbitrary gateway
+      `response_format: {type: 'json_object'}` and *drops the schema entirely* — it will not assume a
+      gateway implements strict schemas. A model asked for JSON with no shape invents one, which
+      arrives as a non-conforming failure per item and reads exactly like a bad model. First-party
+      providers take the schema natively (OpenAI a strict `json_schema` on the Responses call), and
+      a test now asserts each half
+- [x] 11.4 Delete `src/ai/openai-compatible.ts`. Its retry, timeout, bounded concurrency, usage
+      reporting, and credential-free failure reasons are all in the new adapter; keeping a
+      hand-rolled second transport for the same job is the duplication the seam exists to avoid.
+      **Behaviour dropped deliberately**: the runtime `json_schema` → `json_object` downgrade on
+      first rejection. The schema now travels in the prompt for that identity from the first request,
+      so there is nothing to downgrade
+- [x] 11.5 Tests: each synchronous identity resolving to one adapter with no code change; the two
+      Anthropic identities differing only in when they answer; the schema reaching the model both
+      ways; retry bounded and then given up per item; a timeout as a per-item failure; a
+      non-conforming response failed rather than coerced; a 401 whose body echoes the key never
+      putting it in a reason; concurrency capped; reported usage carried to the ledger
+- [x] 11.6 Correct the "unavailable" notice on the pull request list and the complexity chart. It
+      claimed *the model provider is not responding* — which nothing checked; the state is "every
+      attempt so far failed" — and promised *insights will resume on a later run*, which has been
+      false since 8.9 removed the sweep. It now says what the state is and that the reason is on the
+      rows that failed
+- [x] 11.7 Update `.env.example`, `docs/architecture.md`, and `docs/deploy.md`: the four identities,
+      which answer in place, and why a synchronous one is the default advice
+- [ ] 11.8 Point the deployment at `AI_PROVIDER=openai` with `AI_API_KEY` and `AI_MODEL`, click
+      `AI Analyze` on one pull request, and read the result — this is 7.4, 9.9, and 10.4, and it is
+      still the thing that has never been observed

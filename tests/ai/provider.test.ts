@@ -19,7 +19,7 @@ import {
   supportsEffort,
 } from '../../src/ai/config';
 import { resolveProvider } from '../../src/ai/resolve';
-import { OpenAiCompatibleProvider } from '../../src/ai/openai-compatible';
+import { languageModelFor, SdkProvider } from '../../src/ai/sdk';
 import { AnthropicProvider } from '../../src/ai/anthropic';
 import { startRun, collectRun } from '../../src/ai/run';
 import { interpretResult, parseJsonOutput } from '../../src/ai/result';
@@ -92,14 +92,52 @@ function stubGateway(
     }
     const payload =
       scripted.body ??
-      JSON.stringify({ choices: [{ message: { content: JSON.stringify(scripted.content) } }] });
-    return new Response(payload, { status: scripted.status ?? 200 });
+      JSON.stringify({
+        id: 'chatcmpl-1',
+        object: 'chat.completion',
+        created: 0,
+        model: 'test-model',
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: JSON.stringify(scripted.content) },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 11, completion_tokens: 7 },
+      });
+    return new Response(payload, {
+      status: scripted.status ?? 200,
+      headers: { 'content-type': 'application/json' },
+    });
   }) as unknown as typeof fetch;
   return { fetchImpl, sent, urlHeaders: () => sent };
 }
 
+/**
+ * The synchronous adapter over a stubbed gateway. Built through `languageModelFor` rather than
+ * around it, so the identity → vendor-package mapping is exercised by every adapter test.
+ */
+function syncProvider(
+  gateway: { fetchImpl: typeof fetch },
+  bounds: Partial<typeof BOUNDS> = {},
+  identity: 'openai' | 'anthropic' | 'openai-compatible' = 'openai-compatible',
+): SdkProvider {
+  return new SdkProvider(
+    identity,
+    'test-model',
+    languageModelFor(
+      identity,
+      'test-model',
+      { apiKey: 'secret-key', baseUrl: 'https://llm.internal/v1/' },
+      gateway.fetchImpl,
+    ),
+    { ...BOUNDS, ...bounds },
+  );
+}
+
 async function collectOutcomes(
-  provider: OpenAiCompatibleProvider,
+  provider: SdkProvider,
   requests: readonly AiRequest[],
 ): Promise<AiOutcome[]> {
   const outcomes: AiOutcome[] = [];
@@ -121,19 +159,100 @@ describe('provider resolution', () => {
       config({ provider: 'openai-compatible', baseUrl: 'https://llm.internal/v1', apiKey: 'k', model: 'm' }),
     );
 
-    expect(provider).toBeInstanceOf(OpenAiCompatibleProvider);
+    expect(provider).toBeInstanceOf(SdkProvider);
     // It answers in place: `run` delivers everything and defers nothing.
     expect(provider!.resume).toBeUndefined();
     expect(provider!.model).toBe('m');
   });
 
-  it('builds an Anthropic provider, defaulting the model when none is configured', () => {
-    const provider = resolveProvider('classification', config({ provider: 'anthropic', apiKey: 'k' }));
+  /**
+   * Changing provider is configuration and nothing else — the point of routing every synchronous
+   * identity through one adapter (spec: "The model provider is selected by configuration").
+   */
+  it('builds each synchronous identity from the same adapter, with no code change', () => {
+    for (const identity of ['openai', 'anthropic', 'openai-compatible'] as const) {
+      const provider = resolveProvider(
+        'insights',
+        config({ provider: identity, baseUrl: 'https://llm.internal/v1', apiKey: 'k', model: 'm' }),
+      );
+
+      expect(provider).toBeInstanceOf(SdkProvider);
+      expect(provider!.name).toBe(identity);
+      expect(provider!.resume).toBeUndefined();
+    }
+  });
+
+  it('builds the Anthropic batch provider, defaulting the model when none is configured', () => {
+    const provider = resolveProvider(
+      'classification',
+      config({ provider: 'anthropic-batch', apiKey: 'k' }),
+    );
 
     expect(provider).toBeInstanceOf(AnthropicProvider);
     // It batches, which above the seam is only visible as "it can be resumed".
     expect(typeof provider!.resume).toBe('function');
     expect(provider!.model).toBe(DEFAULT_ANTHROPIC_MODEL);
+  });
+
+  /**
+   * The two Anthropic identities are the same vendor and the same model, and differ only in when
+   * the answer arrives. That difference is the one a deployment has to make on purpose: `anthropic`
+   * answers inside the job a member is waiting on, `anthropic-batch` costs half and answers later.
+   */
+  it('keeps the two Anthropic identities apart by when they answer, not by model', () => {
+    const settings = config({ apiKey: 'k' });
+    const sync = resolveProvider('insights', { ...settings, provider: 'anthropic' })!;
+    const batch = resolveProvider('insights', { ...settings, provider: 'anthropic-batch' })!;
+
+    expect(sync.model).toBe(batch.model);
+    expect(sync.resume).toBeUndefined();
+    expect(typeof batch.resume).toBe('function');
+  });
+
+  /**
+   * The same credential and the same model reach Anthropic's ordinary Messages endpoint, not its
+   * batch one — asserted on the wire, because "it answers in place now" is a claim about which URL
+   * is called, and a deployment keeping its existing `AI_API_KEY` and `AI_MODEL` is relying on it.
+   */
+  it('sends the non-batching Anthropic identity to the messages endpoint, schema and all', async () => {
+    const urls: string[] = [];
+    const bodies: Record<string, unknown>[] = [];
+    const fetchImpl = (async (url: unknown, init: RequestInit) => {
+      urls.push(String(url));
+      bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          id: 'msg_1',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-sonnet-5',
+          content: [{ type: 'text', text: '{"colour":"blue"}' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 11, output_tokens: 7 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const provider = new SdkProvider(
+      'anthropic',
+      'claude-sonnet-5',
+      languageModelFor(
+        'anthropic',
+        'claude-sonnet-5',
+        { apiKey: 'sk-ant-secret', baseUrl: undefined },
+        fetchImpl,
+      ),
+      BOUNDS,
+    );
+    const outcomes = await collectOutcomes(provider, [{ customId: 'a', content: 'the change' }]);
+
+    expect(urls[0]).toBe('https://api.anthropic.com/v1/messages');
+    expect(urls[0]).not.toContain('batches');
+    // The schema travels natively here, so it is not also pasted into the instruction block.
+    expect(bodies[0]).toMatchObject({ output_config: { format: { type: 'json_schema' } } });
+    expect(JSON.stringify(bodies[0]!.system)).toBe(JSON.stringify([{ type: 'text', text: TASK.instructionPrefix }]));
+    expect(outcomes[0]).toMatchObject({ status: 'ok', value: { colour: 'blue' } });
   });
 
   it('lets one feature override the model while the other keeps the default', () => {
@@ -161,99 +280,92 @@ describe('provider resolution', () => {
     expect(() => resolveProvider('classification', config({ provider: 'anthropic' }))).toThrow(
       /AI_API_KEY/,
     );
+    expect(() => resolveProvider('classification', config({ provider: 'openai', apiKey: 'k' }))).toThrow(
+      /AI_MODEL/,
+    );
     expect(() =>
       resolveProvider('classification', config({ provider: 'openai-compatible', apiKey: 'k', model: 'm' })),
     ).toThrow(/AI_BASE_URL/);
   });
 });
 
-describe('the OpenAI-compatible adapter', () => {
-  it('maps a task onto a strict json_schema chat completion', async () => {
+describe('the synchronous adapter', () => {
+  it('maps a task onto one constrained completion per item', async () => {
     const gateway = stubGateway(() => ({ content: { colour: 'blue' } }));
-    const provider = new OpenAiCompatibleProvider('test-model', {
-      baseUrl: 'https://llm.internal/v1/',
-      apiKey: 'secret-key',
-      bounds: BOUNDS,
-      fetchImpl: gateway.fetchImpl,
-    });
 
-    const outcomes = await collectOutcomes(provider, [{ customId: 'a', content: 'the change' }]);
+    const outcomes = await collectOutcomes(syncProvider(gateway), [
+      { customId: 'a', content: 'the change' },
+    ]);
 
-    expect(outcomes).toEqual([{ customId: 'a', status: 'ok', value: { colour: 'blue' } }]);
+    expect(outcomes).toEqual([
+      // Usage as the gateway reported it: what the ledger settles against (design D11).
+      { customId: 'a', status: 'ok', value: { colour: 'blue' }, usage: { inputTokens: 11, outputTokens: 7 } },
+    ]);
     expect(gateway.sent[0]).toMatchObject({
       model: 'test-model',
       max_tokens: 64,
-      response_format: {
-        type: 'json_schema',
-        json_schema: { name: 'colour', schema: TASK.schema, strict: true },
-      },
-      messages: [
-        { role: 'system', content: 'Answer with a colour.' },
-        { role: 'user', content: 'the change' },
-      ],
+      messages: [{ role: 'system' }, { role: 'user', content: 'the change' }],
     });
   });
 
-  it('falls back to json_object, carrying the schema in the instructions', async () => {
-    const gateway = stubGateway((_body, call) =>
-      call === 1
-        ? { status: 400, body: 'response_format json_schema is not supported' }
-        : { content: { colour: 'green' } },
-    );
-    const provider = new OpenAiCompatibleProvider('test-model', {
-      baseUrl: 'https://llm.internal/v1',
-      apiKey: 'k',
-      bounds: BOUNDS,
-      fetchImpl: gateway.fetchImpl,
-    });
+  /**
+   * The bug this exists to keep fixed. A gateway is sent `response_format: {type: 'json_object'}` —
+   * "some JSON", with no shape — because the SDK cannot assume an arbitrary endpoint implements
+   * strict schemas. Sent that and nothing else, a model invents a shape, which arrives as a
+   * non-conforming failure per item and reads exactly like a bad model (design R1).
+   */
+  it('carries the schema in the instructions when the transport will not', async () => {
+    const gateway = stubGateway(() => ({ content: { colour: 'green' } }));
 
-    const outcomes = await collectOutcomes(provider, [{ customId: 'a', content: 'x' }]);
+    const outcomes = await collectOutcomes(syncProvider(gateway), [{ customId: 'a', content: 'x' }]);
 
     expect(outcomes[0]!.status).toBe('ok');
-    expect(provider.responseFormat).toBe('json_object');
-    expect(gateway.sent[1]!.response_format).toEqual({ type: 'json_object' });
-    // Validation is unchanged; the schema simply moves into the prefix.
-    const system = (gateway.sent[1]!.messages as { content: string }[])[0]!.content;
+    const system = (gateway.sent[0]!.messages as { content: string }[])[0]!.content;
     expect(system).toContain('Answer with a colour.');
     expect(system).toContain('"colour"');
   });
 
+  /**
+   * And the other half of the same rule: a provider that *does* take a schema natively is given
+   * one, rather than the schema being pasted into the prompt of every provider alike.
+   */
+  it('lets a first-party provider take the schema natively', async () => {
+    const gateway = stubGateway(() => ({ content: { colour: 'blue' } }));
+
+    await collectOutcomes(syncProvider(gateway, {}, 'openai'), [{ customId: 'a', content: 'x' }]);
+
+    const sent = gateway.sent[0] as { text?: { format?: { type?: string; schema?: unknown } } };
+    expect(sent.text?.format).toMatchObject({ type: 'json_schema', schema: TASK.schema });
+  });
+
   it('retries a transient status within its bounds and then gives up per item', async () => {
     const gateway = stubGateway((_body, call) =>
-      call < 3 ? { status: 503, body: 'upstream busy' } : { content: { colour: 'red' } },
+      call < 2 ? { status: 503, body: 'upstream busy' } : { content: { colour: 'red' } },
     );
-    const provider = new OpenAiCompatibleProvider('test-model', {
-      baseUrl: 'https://llm.internal/v1',
-      apiKey: 'k',
-      bounds: BOUNDS,
-      fetchImpl: gateway.fetchImpl,
-    });
+    const bounds = { requestTimeoutMs: 30_000, maxRetries: 2 };
 
-    expect((await collectOutcomes(provider, [{ customId: 'a', content: 'x' }]))[0]!.status).toBe('ok');
+    expect(
+      (await collectOutcomes(syncProvider(gateway, bounds), [{ customId: 'a', content: 'x' }]))[0]!
+        .status,
+    ).toBe('ok');
+    expect(gateway.sent).toHaveLength(2);
 
     const alwaysDown = stubGateway(() => ({ status: 503, body: 'upstream busy' }));
-    const failing = new OpenAiCompatibleProvider('test-model', {
-      baseUrl: 'https://llm.internal/v1',
-      apiKey: 'k',
-      bounds: BOUNDS,
-      fetchImpl: alwaysDown.fetchImpl,
-    });
-    const outcome = (await collectOutcomes(failing, [{ customId: 'a', content: 'x' }]))[0]!;
+    const outcome = (
+      await collectOutcomes(syncProvider(alwaysDown, bounds), [{ customId: 'a', content: 'x' }])
+    )[0]!;
 
+    // Bounded: it gives up and the item stays eligible, rather than retrying forever.
     expect(outcome.status).toBe('failed');
-    expect(alwaysDown.sent).toHaveLength(BOUNDS.maxRetries);
+    expect(alwaysDown.sent).toHaveLength(2);
   });
 
   it('records a timeout as a per-item failure, leaving the item for a later run', async () => {
     const gateway = stubGateway(() => ({ hang: true }));
-    const provider = new OpenAiCompatibleProvider('test-model', {
-      baseUrl: 'https://llm.internal/v1',
-      apiKey: 'k',
-      bounds: { ...BOUNDS, maxRetries: 1 },
-      fetchImpl: gateway.fetchImpl,
-    });
 
-    const outcome = (await collectOutcomes(provider, [{ customId: 'a', content: 'x' }]))[0]!;
+    const outcome = (
+      await collectOutcomes(syncProvider(gateway, { maxRetries: 1 }), [{ customId: 'a', content: 'x' }])
+    )[0]!;
 
     expect(outcome).toMatchObject({ customId: 'a', status: 'failed' });
     expect(outcome.status === 'failed' && outcome.reason).toMatch(/did not respond within 50ms/);
@@ -261,37 +373,36 @@ describe('the OpenAI-compatible adapter', () => {
 
   it('treats a non-conforming response as a failure rather than coercing it', async () => {
     const gateway = stubGateway(() => ({
-      body: JSON.stringify({ choices: [{ message: { content: 'not json at all' } }] }),
+      body: JSON.stringify({
+        id: 'x',
+        object: 'chat.completion',
+        created: 0,
+        model: 'test-model',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'not json at all' }, finish_reason: 'stop' }],
+      }),
     }));
-    const provider = new OpenAiCompatibleProvider('test-model', {
-      baseUrl: 'https://llm.internal/v1',
-      apiKey: 'k',
-      bounds: BOUNDS,
-      fetchImpl: gateway.fetchImpl,
-    });
 
-    const outcome = (await collectOutcomes(provider, [{ customId: 'a', content: 'x' }]))[0]!;
+    const outcome = (
+      await collectOutcomes(syncProvider(gateway), [{ customId: 'a', content: 'x' }])
+    )[0]!;
 
-    expect(outcome).toEqual({
-      customId: 'a',
-      status: 'failed',
-      reason: 'Model output was not valid JSON',
-    });
+    expect(outcome).toMatchObject({ customId: 'a', status: 'failed' });
+    expect(outcome.status === 'failed' && outcome.reason).toMatch(/required shape/);
+    // No value was invented for it.
+    expect('value' in outcome).toBe(false);
   });
 
   it('never puts the credential in a failure reason', async () => {
     const gateway = stubGateway(() => ({ status: 401, body: 'bad key: secret-key' }));
-    const provider = new OpenAiCompatibleProvider('test-model', {
-      baseUrl: 'https://llm.internal/v1',
-      apiKey: 'secret-key',
-      bounds: BOUNDS,
-      fetchImpl: gateway.fetchImpl,
-    });
 
-    const outcome = (await collectOutcomes(provider, [{ customId: 'a', content: 'x' }]))[0]!;
+    const outcome = (
+      await collectOutcomes(syncProvider(gateway), [{ customId: 'a', content: 'x' }])
+    )[0]!;
 
     expect(outcome.status).toBe('failed');
-    // The reason is built from the status, never from the body or the configuration.
+    // The reason is built from the status, never from the body or the configuration — and the
+    // body here echoes the key back, which is exactly what a gateway does when it rejects one.
+    expect(outcome.status === 'failed' && outcome.reason).toBe('Provider returned 401');
     expect(JSON.stringify(outcome)).not.toContain('secret-key');
   });
 
@@ -303,21 +414,24 @@ describe('the OpenAI-compatible adapter', () => {
       await new Promise((resolve) => setTimeout(resolve, 5));
       inFlight--;
       return new Response(
-        JSON.stringify({ choices: [{ message: { content: '{"colour":"blue"}' } }] }),
+        JSON.stringify({
+          id: 'x',
+          object: 'chat.completion',
+          created: 0,
+          model: 'test-model',
+          choices: [
+            { index: 0, message: { role: 'assistant', content: '{"colour":"blue"}' }, finish_reason: 'stop' },
+          ],
+        }),
+        { headers: { 'content-type': 'application/json' } },
       );
     }) as unknown as typeof fetch;
-    const provider = new OpenAiCompatibleProvider('test-model', {
-      baseUrl: 'https://llm.internal/v1',
-      apiKey: 'k',
-      bounds: { ...BOUNDS, maxConcurrency: 2 },
-      fetchImpl,
-    });
 
     const requests = Array.from({ length: 8 }, (_v, index) => ({
       customId: `pr-${index}`,
       content: 'x',
     }));
-    const outcomes = await collectOutcomes(provider, requests);
+    const outcomes = await collectOutcomes(syncProvider({ fetchImpl }, { maxConcurrency: 2 }), requests);
 
     expect(outcomes).toHaveLength(8);
     expect(peak).toBeLessThanOrEqual(2);
@@ -561,12 +675,7 @@ describe('starting a run', () => {
   it('delivers every result on a sync provider before returning', async () => {
     const workspace = await seedWorkspace(db());
     const gateway = stubGateway(() => ({ content: { colour: 'blue' } }));
-    const provider = new OpenAiCompatibleProvider('test-model', {
-      baseUrl: 'https://llm.internal/v1',
-      apiKey: 'k',
-      bounds: BOUNDS,
-      fetchImpl: gateway.fetchImpl,
-    });
+    const provider = syncProvider(gateway);
     const seen: AiOutcome[] = [];
 
     const handle = await startRun(db(), workspace.id, provider, {
@@ -591,12 +700,7 @@ describe('starting a run', () => {
   it('keeps results already written when a run dies partway through', async () => {
     const workspace = await seedWorkspace(db());
     const gateway = stubGateway(() => ({ content: { colour: 'blue' } }));
-    const provider = new OpenAiCompatibleProvider('test-model', {
-      baseUrl: 'https://llm.internal/v1',
-      apiKey: 'k',
-      bounds: { ...BOUNDS, maxConcurrency: 1 },
-      fetchImpl: gateway.fetchImpl,
-    });
+    const provider = syncProvider(gateway, { maxConcurrency: 1 });
     const written: string[] = [];
 
     await expect(
@@ -695,11 +799,13 @@ describe('the AI seam is server-side only', () => {
     }
   });
 
-  it('keeps the vendor SDK behind the seam', () => {
+  it('keeps the vendor SDKs behind the seam', () => {
     const importers = sourceFiles('src').filter((file) =>
-      /from '@anthropic-ai\/sdk'/.test(readFileSync(file, 'utf8')),
+      /from '(@anthropic-ai\/sdk|ai|@ai-sdk\/[a-z-]+)'/.test(readFileSync(file, 'utf8')),
     );
 
-    expect(importers).toEqual([join('src', 'ai', 'anthropic.ts')]);
+    // Two adapter files and nothing else. A feature that wanted to reach a model directly would
+    // have to appear here first (design D2, D10).
+    expect(importers.sort()).toEqual([join('src', 'ai', 'anthropic.ts'), join('src', 'ai', 'sdk.ts')]);
   });
 });

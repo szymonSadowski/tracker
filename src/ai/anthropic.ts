@@ -1,10 +1,13 @@
 /**
  * The Anthropic batch adapter (design D2), lifted from what `AnthropicClassificationProvider`
- * did before the seam existed.
+ * did before the seam existed. Selected as `AI_PROVIDER=anthropic-batch`.
  *
- * The one module in the codebase that imports `@anthropic-ai/sdk`. Message Batches are half the
- * standard price and both AI features are entirely latency-insensitive, so this shape is worth
- * keeping even though the default deployment target has no batch mechanism.
+ * The one module in the codebase that imports `@anthropic-ai/sdk`, and the only provider that
+ * defers. Message Batches are half the standard price, which is worth having for work nobody is
+ * waiting on — a bulk classification pass over a backfill. It is the wrong shape for work somebody
+ * *is* waiting on: a member who clicked `AI Analyze` gets a submitted batch and a poll chain, and
+ * the answer arrives in tens of minutes at best. That is what `AI_PROVIDER=anthropic` is for; it
+ * reaches the same vendor and model through `src/ai/sdk.ts` and answers inside the job.
  */
 import 'server-only';
 import Anthropic from '@anthropic-ai/sdk';
@@ -18,7 +21,7 @@ import type { AiOutcome, AiProvider, AiRequest, AiTask, DeferredRun } from './pr
  * second kind of provider (design D2).
  */
 export class AnthropicProvider implements AiProvider {
-  readonly name = 'anthropic';
+  readonly name = 'anthropic-batch';
 
   private readonly client: Anthropic;
 
