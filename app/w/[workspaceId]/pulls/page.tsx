@@ -273,86 +273,108 @@ export default async function PullRequestsPage({
       {pullRequests.length === 0 ? (
         <p className="notice">No pull requests match these filters in this period.</p>
       ) : (
-        <table>
-          <thead>
-            <tr>
-              <th>Pull request</th>
-              <th>Repository</th>
-              <th>Author</th>
-              <th>{state === 'merged' ? 'Merged' : 'Opened'}</th>
-              <th>Cycle time</th>
-              <th>To first review</th>
-              <th>Size</th>
-              <th className="complexity-column">Complexity</th>
-              <th className="insights-column">Insights</th>
-            </tr>
-          </thead>
-          <tbody>
-            {pullRequests.map((pullRequest) => {
-              // One state per row, read by both insight columns (design D15).
-              const display = complexityDisplay(pullRequest, { canRequest: insights.canRequest });
-              return (
-                <tr key={pullRequest.id}>
-                  <td>
-                    {pullRequest.url ? (
-                      <a href={pullRequest.url} target="_blank" rel="noreferrer">
-                        #{pullRequest.number} {pullRequest.title}
-                      </a>
-                    ) : (
-                      <>
-                        #{pullRequest.number} {pullRequest.title}
-                      </>
-                    )}
-                  </td>
-                  <td>{pullRequest.repositoryFullName}</td>
-                  <td>{pullRequest.authorLogin ?? UNAVAILABLE}</td>
-                  <td className="numeric">
-                    {formatDate(state === 'merged' ? pullRequest.mergedAt : pullRequest.openedAt)}
-                  </td>
-                  <td
-                    className={`numeric${pullRequest.cycleTimeSeconds === null ? ' absent' : ''}`}
-                  >
-                    {formatDuration(pullRequest.cycleTimeSeconds)}
-                  </td>
-                  <td
-                    className={`numeric${
-                      pullRequest.timeToFirstReviewSeconds === null ? ' absent' : ''
-                    }`}
-                  >
-                    {formatDuration(pullRequest.timeToFirstReviewSeconds)}
-                  </td>
-                  <td className="numeric">
-                    {pullRequest.sizeBucket?.toUpperCase() ?? UNAVAILABLE}{' '}
-                    {pullRequest.additions !== null ? (
-                      <span className="muted">
-                        +{pullRequest.additions}/−{pullRequest.deletions ?? 0}
-                      </span>
-                    ) : null}
-                  </td>
-                  <td
-                    className={`complexity-column${
-                      pullRequest.complexityBand === null ? ' absent' : ''
-                    }`}
-                  >
-                    <ComplexityCell
-                      display={display}
-                      pullRequestId={pullRequest.id}
-                      analyzeAction={requestInsightAction.bind(null, workspaceId)}
-                      overrideAction={
-                        access.role === 'owner'
-                          ? overrideComplexityAction.bind(null, workspaceId)
-                          : undefined
-                      }
-                    />
-                  </td>
-                  <td className={`insights-column${display.kind === 'insight' ? '' : ' absent'}`}>
-                    <InsightCell display={display} />
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        // Below the table's own minimum this box scrolls, so the page never does.
+        <div className="table-scroll">
+          <table className="pull-request-table">
+            {/*
+            Nine columns inside a 1080px shell, two of them prose. Discovered from their contents
+            they do not fit: `td.numeric` is `nowrap`, so "Not available" claims its full width
+            twice over, and the table then overflows the page rather than the cell. So the shares
+            are declared here and `table-layout: fixed` holds them — the two prose columns take what
+            is left over, and nothing a cell contains can push the page sideways.
+          */}
+            <colgroup>
+              <col style={{ width: '16%' }} />
+              <col style={{ width: '10%' }} />
+              <col style={{ width: '10%' }} />
+              <col style={{ width: '8%' }} />
+              <col style={{ width: '7%' }} />
+              <col style={{ width: '8%' }} />
+              {/* Wide enough to hold `+3762/−1655` whole on a line of its own; see the numeric rule. */}
+              <col style={{ width: '11%' }} />
+              <col style={{ width: '11%' }} />
+              <col style={{ width: '19%' }} />
+            </colgroup>
+            <thead>
+              <tr>
+                <th>Pull request</th>
+                <th>Repository</th>
+                <th>Author</th>
+                <th>{state === 'merged' ? 'Merged' : 'Opened'}</th>
+                <th>Cycle time</th>
+                <th>To first review</th>
+                <th>Size</th>
+                <th className="complexity-column">Complexity</th>
+                <th className="insights-column">Insights</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pullRequests.map((pullRequest) => {
+                // One state per row, read by both insight columns (design D15).
+                const display = complexityDisplay(pullRequest, { canRequest: insights.canRequest });
+                return (
+                  <tr key={pullRequest.id}>
+                    <td>
+                      {pullRequest.url ? (
+                        <a href={pullRequest.url} target="_blank" rel="noreferrer">
+                          #{pullRequest.number} {pullRequest.title}
+                        </a>
+                      ) : (
+                        <>
+                          #{pullRequest.number} {pullRequest.title}
+                        </>
+                      )}
+                    </td>
+                    <td>{pullRequest.repositoryFullName}</td>
+                    <td>{pullRequest.authorLogin ?? UNAVAILABLE}</td>
+                    <td className="numeric">
+                      {formatDate(state === 'merged' ? pullRequest.mergedAt : pullRequest.openedAt)}
+                    </td>
+                    <td
+                      className={`numeric${pullRequest.cycleTimeSeconds === null ? ' absent' : ''}`}
+                    >
+                      {formatDuration(pullRequest.cycleTimeSeconds)}
+                    </td>
+                    <td
+                      className={`numeric${
+                        pullRequest.timeToFirstReviewSeconds === null ? ' absent' : ''
+                      }`}
+                    >
+                      {formatDuration(pullRequest.timeToFirstReviewSeconds)}
+                    </td>
+                    <td className="numeric">
+                      {pullRequest.sizeBucket?.toUpperCase() ?? UNAVAILABLE}{' '}
+                      {pullRequest.additions !== null ? (
+                        <span className="muted">
+                          +{pullRequest.additions}/−{pullRequest.deletions ?? 0}
+                        </span>
+                      ) : null}
+                    </td>
+                    <td
+                      className={`complexity-column${
+                        pullRequest.complexityBand === null ? ' absent' : ''
+                      }`}
+                    >
+                      <ComplexityCell
+                        display={display}
+                        pullRequestId={pullRequest.id}
+                        analyzeAction={requestInsightAction.bind(null, workspaceId)}
+                        overrideAction={
+                          access.role === 'owner'
+                            ? overrideComplexityAction.bind(null, workspaceId)
+                            : undefined
+                        }
+                      />
+                    </td>
+                    <td className={`insights-column${display.kind === 'insight' ? '' : ' absent'}`}>
+                      <InsightCell display={display} />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       )}
     </main>
   );
