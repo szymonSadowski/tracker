@@ -91,6 +91,7 @@ const LIST_ROW: PullRequestListItem = {
   insightFailureReason: null,
   insightStatus: null,
   insightInFlight: false,
+  insightRequested: false,
 };
 
 const db = databaseFixture();

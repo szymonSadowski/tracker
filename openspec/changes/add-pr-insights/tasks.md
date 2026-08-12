@@ -315,7 +315,7 @@ place and not in the other that needs it.*
       carrying `poll` in the payload; the key still collapses two workers racing the same poll. Not a
       cadence problem — the first two hypotheses (drain cadence, then a swallowed *initial* enqueue)
       were both wrong, and only the jobs table distinguished them
-- [ ] 10.2 **A request is invisible until dispatch.** `requestInsightAction` enqueues a job and calls
+- [x] 10.2 **A request is invisible until dispatch.** `requestInsightAction` enqueues a job and calls
       `revalidatePath`, but writes nothing to `pr_insights` — the `pending` claim is written later by
       `claimInsights` when `workspace.generate_insights` runs. So the re-render after a click finds no
       insight row and correctly renders the `AI Analyze` control again. The member sees no
@@ -323,7 +323,17 @@ place and not in the other that needs it.*
       pending after activation"; activation does not produce pending, dispatch does. Decide where the
       requested state lives — a claim written at request time, a read model that can see a queued job,
       or an explicit *requested* state distinct from *pending* — rather than adding client-side
-      optimism over a row that is genuinely unchanged. Revises 8.11
+      optimism over a row that is genuinely unchanged. Revises 8.11.
+      **Decided: the read model sees the queued job** (`src/jobs/requests.ts`, the predicate beside
+      the dedupe key that already makes a second click free). A claim written at request time was
+      rejected because `listEligible` excludes claimed rows — the job the click enqueues would then
+      find nothing to do — and a fourth stored state was rejected because it needs its own expiry
+      rule to be kept in step with the claim's TTL, which is the section 9 bug re-introduced one
+      table over. The queue already *is* the record of a request: `requestInsight` reads it that way
+      to rate-limit a member, and a job that is given up on takes the acknowledgement with it, so the
+      control comes back with no second rule to write. `listPullRequests` and `insightState` both
+      read it, the cell says *Queued* before dispatch and *Pending* after — different facts from
+      different tables, and the two overlap because the claim is written inside the job
 - [x] 10.3a Regression test for 10.1: a poll enqueued by a *running* poll extends the chain, and two
       workers racing the same poll still collapse to one job. The parent comes from `startRun` rather
       than a hard-coded key — a fixture that supplies the key cannot show a bug that *is* the key
@@ -331,7 +341,11 @@ place and not in the other that needs it.*
       existing test at `tests/ai/provider.test.ts` asserted only `collectRun`'s `{pending: true}`
       return value and never that a successor job existed, which is exactly how this shipped —
       reporting that more work is owed is not the same as scheduling it
-- [ ] 10.3b Test for 10.2: a request rendering as acknowledged before any job has run; a second
-      request while one is outstanding still collapsing
+- [x] 10.3b Test for 10.2: a request rendering as acknowledged before any job has run; a second
+      request while one is outstanding still collapsing. Both in `tests/insights/request.test.ts`,
+      against `listPullRequests` and `complexityDisplay` rather than the enqueue's return value —
+      what shipped broken was the *render*, and a test that asserts `{status: 'queued'}` passes on
+      the bug. Two more cover the hand-offs the choice of read model makes: the acknowledgement
+      surviving dispatch (claim written, job left the queue) and lapsing when a job is given up on
 - [ ] 10.4 Retry 9.9 once 10.1 and 10.2 land — the hand-check of a delivered insight is still what
       7.4 and 9.9 have never reached

@@ -1,10 +1,10 @@
 /**
  * What one pull request row says about its insight (design D1, D9, D12).
  *
- * Three states that are not the same thing and must not be shown the same way: *pending* means a
- * run has been dispatched for this row, *unavailable* means nobody has asked, and a band means
- * there is an insight. Which of the three a row is in comes from the row; whether asking is
- * possible at all comes from the workspace.
+ * Three states that are not the same thing and must not be shown the same way: *pending* means an
+ * answer is owed for this row — asked for and queued, or dispatched — *unavailable* means nobody
+ * has asked, and a band means there is an insight. Which of the three a row is in comes from the
+ * row; whether asking is possible at all comes from the workspace.
  *
  * This is a function of stored values and nothing else — which is the point. The rule it carries,
  * *"the control appears only where there is something to ask for, and rendering it starts
@@ -14,8 +14,15 @@
 import type { PullRequestListItem } from '../analysis/aggregate';
 
 export type ComplexityDisplay =
-  /** A run is in flight. Not a backlog position: somebody asked, and it has been dispatched. */
-  | { kind: 'pending'; canAnalyze: false }
+  /**
+   * Somebody asked and no answer has landed. Not a backlog position: this row was named.
+   *
+   * `stage` says how far it has got, because the two halves of the wait are answerable from
+   * different tables and mean different things: *requested* is a job in the queue, *dispatched* is
+   * a model holding the change. A member who has just clicked is told so either way — the gap
+   * between the two is where the click used to vanish (task 10.2).
+   */
+  | { kind: 'pending'; canAnalyze: false; stage: 'requested' | 'dispatched' }
   /** Nobody has asked, or the last attempt failed. Under a request-driven trigger this is the
    *  ordinary case, not a queue that is behind. */
   | { kind: 'absent'; canAnalyze: boolean; failureReason: string | null }
@@ -43,14 +50,25 @@ export function complexityDisplay(
   pullRequest: PullRequestListItem,
   options: { canRequest: boolean },
 ): ComplexityDisplay {
+  /**
+   * A run is outstanding: dispatched, or queued and not dispatched yet. Both mean the same thing
+   * to a member — an answer is coming and asking again buys nothing — and they must be treated
+   * alike here or the second click is invited during the whole of the queue's latency.
+   */
+  const outstanding = pullRequest.insightInFlight || pullRequest.insightRequested;
+  const stage = pullRequest.insightInFlight ? 'dispatched' : 'requested';
+
   if (pullRequest.insightStatus === 'pending') {
-    return { kind: 'pending', canAnalyze: false };
+    return { kind: 'pending', canAnalyze: false, stage };
   }
   if (pullRequest.complexityBand === null) {
+    // Nothing to show yet. If something is owed, say so — including a re-run of a row whose last
+    // attempt failed, which would otherwise fall back to reporting the old failure and no control.
+    if (outstanding) return { kind: 'pending', canAnalyze: false, stage };
     return {
       kind: 'absent',
-      // Only where there is something to ask for: no insight, and none in flight.
-      canAnalyze: options.canRequest && !pullRequest.insightInFlight,
+      // Only where there is something to ask for: no insight, and nothing outstanding.
+      canAnalyze: options.canRequest,
       failureReason: pullRequest.insightFailureReason,
     };
   }
@@ -65,14 +83,13 @@ export function complexityDisplay(
      * overwrite it. And a row already re-analyzing has a run outstanding — offering the control
      * again would only invite paying twice for it.
      */
-    canAnalyze:
-      options.canRequest && !pullRequest.complexityCorrected && !pullRequest.insightInFlight,
+    canAnalyze: options.canRequest && !pullRequest.complexityCorrected && !outstanding,
     band: pullRequest.complexityBand,
     score: pullRequest.complexityScore,
     description: pullRequest.description,
     rationale: pullRequest.scoreRationale,
     truncated: pullRequest.diffTruncated,
     correctedByOwner: pullRequest.complexityCorrected,
-    reanalyzing: pullRequest.insightInFlight,
+    reanalyzing: outstanding,
   };
 }

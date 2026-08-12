@@ -12,6 +12,7 @@
  *    merged counts only, in name order (D10 as amended by `add-per-author-throughput`).
  */
 import { observedStatus, reclaimBefore, unclaimedClause } from '../db/claim-window';
+import { outstandingRequestClause } from '../jobs/requests';
 import type { WorkspaceScope } from '../db/scope';
 import type { SizeBucket } from './metrics';
 
@@ -308,6 +309,14 @@ export interface PullRequestListItem {
    * existing answer on screen instead of blanking it while the new one is computed.
    */
   insightInFlight: boolean;
+  /**
+   * Somebody has asked and no run has been dispatched yet — a job naming this pull request is
+   * queued or running (`src/jobs/requests.ts`).
+   *
+   * Read separately from `insightInFlight` because the two are different reports: one says a model
+   * has the change, the other says the queue has the request. Both mean *do not offer to ask again*.
+   */
+  insightRequested: boolean;
 }
 
 /**
@@ -387,6 +396,7 @@ export async function listPullRequests(
     insight_failure_reason: string | null;
     insight_status: string | null;
     insight_in_flight: boolean | null;
+    insight_requested: boolean | null;
   }>(
     `SELECT pr.id, pr.number, pr.title, pr.url, pr.state,
             r.full_name AS repository_full_name,
@@ -398,7 +408,8 @@ export async function listPullRequests(
             i.diff_truncated, i.human_corrected AS complexity_corrected,
             i.failure_reason AS insight_failure_reason,
             ${observedStatus('i', claimTtlParam)} AS insight_status,
-            NOT ${unclaimedClause('i', claimTtlParam)} AS insight_in_flight
+            NOT ${unclaimedClause('i', claimTtlParam)} AS insight_in_flight,
+            ${outstandingRequestClause('a.workspace_id', 'a.pull_request_id')} AS insight_requested
        FROM pr_analysis a
        JOIN pull_requests pr ON pr.id = a.pull_request_id
        JOIN repositories r ON r.id = a.repository_id
@@ -437,6 +448,7 @@ export async function listPullRequests(
     insightFailureReason: row.insight_failure_reason,
     insightStatus: row.insight_status,
     insightInFlight: row.insight_in_flight ?? false,
+    insightRequested: row.insight_requested ?? false,
   }));
 }
 
