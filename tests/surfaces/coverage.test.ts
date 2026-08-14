@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 import { databaseFixture } from '../helpers/db';
 import { seedRepository, seedWorkspace } from '../helpers/factories';
 import { syncStatus } from '../../src/repositories/store';
-import { CoverageNotice, DataCompleteness } from '../../src/ui/components';
+import { CoverageNotice, DataCompleteness, HistoryDepthNotice } from '../../src/ui/components';
 import { formatDay } from '../../src/ui/format';
 
 const db = databaseFixture();
@@ -65,6 +65,75 @@ describe('partial coverage notice', () => {
 
     expect(running).toContain('already extending it');
     expect(running).not.toContain('href');
+  });
+});
+
+/**
+ * All time reaches exactly as far as the data does, so `CoverageNotice` — which compares a period
+ * start against coverage — can never fire for it. What a viewer needs told at all time is whether
+ * the history was ever deepened, which is a different question with a different answer.
+ */
+describe('history depth at all time', () => {
+  const depth = (props: Parameters<typeof HistoryDepthNotice>[0]) =>
+    renderToStaticMarkup(createElement(HistoryDepthNotice, props));
+  const repository = (id: string, historyComplete: boolean) => ({
+    id,
+    fullName: `acme/${id}`,
+    historyComplete,
+  });
+
+  it('says nothing at a fixed period even though history was never deepened', () => {
+    // The old notice compares dates: an all-time range starts at the earliest activity held, which
+    // is never earlier than coverage, so this comparison is silent exactly when it matters.
+    expect(notice({ periodStart: day('2026-04-01'), coverageStart: day('2026-01-15') })).toEqual(
+      '',
+    );
+  });
+
+  it('offers the history sync when a repository was never read back to its first pull request', () => {
+    const markup = depth({
+      coverage: [repository('api', false)],
+      repositoryIds: ['api'],
+      historySyncHref: '/w/1/settings',
+    });
+
+    expect(markup).toContain('missing here rather than absent');
+    expect(markup).toContain('/w/1/settings');
+  });
+
+  it('says nothing once every visible repository has reached its first pull request', () => {
+    expect(depth({ coverage: [repository('api', true)], repositoryIds: ['api'] })).toEqual('');
+  });
+
+  it('describes the viewer’s own repositories, not another’s', () => {
+    // A repository the viewer cannot see cannot make their range look shallower than it is.
+    expect(
+      depth({
+        coverage: [repository('api', true), repository('hidden', false)],
+        repositoryIds: ['api'],
+      }),
+    ).toEqual('');
+  });
+
+  it('points at a running sync rather than offering a second one', () => {
+    const markup = depth({
+      coverage: [repository('api', false)],
+      repositoryIds: ['api'],
+      historySyncing: [
+        { id: 'api', fullName: 'acme/api', coveredFrom: day('2026-01-15'), paused: false },
+      ],
+      historySyncHref: '/w/1/settings',
+    });
+
+    expect(markup).toContain('already extending it');
+    expect(markup).not.toContain('href');
+  });
+
+  it('tells a member who cannot start one who can', () => {
+    const markup = depth({ coverage: [repository('api', false)], repositoryIds: ['api'] });
+
+    expect(markup).toContain('An owner can sync older history');
+    expect(markup).not.toContain('href');
   });
 });
 

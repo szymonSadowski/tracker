@@ -4,19 +4,23 @@ import { workspaceScope } from '@/db/scope';
 import { AccessDeniedError, assertMayViewContributor } from '@/auth/access';
 import { loadWorkspacePage } from '@/ui/page-access';
 import {
+  allTimePeriod,
   listPullRequests,
   periodOfDays,
   teamMetrics,
   type MetricScope,
 } from '@/analysis/aggregate';
 import { syncStatus } from '@/repositories/store';
-import { Card, CoverageNotice, MetricCard, PeriodSelector, Section } from '@/ui/components';
 import {
-  formatCount,
-  formatDate,
-  formatDuration,
-  PERIOD_OPTIONS,
-} from '@/ui/format';
+  Card,
+  ColdStart,
+  CoverageNotice,
+  HistoryDepthNotice,
+  MetricCard,
+  PeriodSelector,
+  Section,
+} from '@/ui/components';
+import { formatCount, formatDate, formatDuration, periodLabel } from '@/ui/format';
 import { chartView } from '@/ui/view-state';
 
 /**
@@ -50,15 +54,36 @@ export default async function ContributorPage({
   if (!contributor) notFound();
 
   const view = chartView(`/w/${workspaceId}/people/${contributorId}`, { period: periodParam });
-  const days = view.days;
+  /**
+   * Resolved against the whole workspace-visible scope rather than this person's own first pull
+   * request, so two people's all-time charts share an x-axis — all time means the workspace's
+   * history, not one person's (design D4).
+   */
+  const period =
+    view.period.kind === 'all'
+      ? await allTimePeriod(scope, { repositoryIds: access.visibleRepositoryIds })
+      : periodOfDays(view.period.days);
+
+  if (period === null) {
+    return (
+      <main>
+        <h1>{contributor.login}</h1>
+        <ColdStart title="No pull request history yet">
+          All time covers the history this workspace holds, and nothing has been ingested yet for
+          the repositories visible to you.
+        </ColdStart>
+      </main>
+    );
+  }
+
   const filter: MetricScope = {
-    period: periodOfDays(days),
+    period,
     repositoryIds: access.visibleRepositoryIds,
     contributorId,
   };
   const [metrics, pullRequests, status] = await Promise.all([
     teamMetrics(scope, filter),
-    listPullRequests(scope, filter, { limit: 50 }),
+    listPullRequests(scope, filter, { pageSize: 50 }),
     syncStatus(db(), workspaceId),
   ]);
 
@@ -66,9 +91,9 @@ export default async function ContributorPage({
     <main>
       <h1>{contributor.login}</h1>
       <PeriodSelector
-        days={days}
-        options={PERIOD_OPTIONS}
-        hrefFor={(option) => view.href({ days: option })}
+        selection={view.period}
+        label={periodLabel(view.period, period)}
+        hrefFor={(option) => view.href({ period: option })}
       />
       <CoverageNotice
         periodStart={filter.period.start}
@@ -76,6 +101,14 @@ export default async function ContributorPage({
         historySyncing={status.historySyncing}
         historySyncHref={access.role === 'owner' ? `/w/${workspaceId}/settings` : undefined}
       />
+      {view.period.kind === 'all' ? (
+        <HistoryDepthNotice
+          coverage={status.coverage}
+          repositoryIds={access.visibleRepositoryIds}
+          historySyncing={status.historySyncing}
+          historySyncHref={access.role === 'owner' ? `/w/${workspaceId}/settings` : undefined}
+        />
+      ) : null}
 
       <div className="cards">
         <Card label="Merged pull requests" value={formatCount(metrics.mergedCount)} />

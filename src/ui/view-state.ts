@@ -17,15 +17,24 @@
  * Only a field explicitly named changes, and only fields the viewer actually chose are emitted —
  * a default stays absent, so a shared link is as short as what it says.
  */
-import { GRANULARITY_OPTIONS, PERIOD_OPTIONS, type Granularity } from './format';
+import {
+  ALL_TIME,
+  GRANULARITY_OPTIONS,
+  PERIOD_OPTIONS,
+  samePeriod,
+  type Granularity,
+  type PeriodSelection,
+} from './format';
 
 export const DEFAULT_PERIOD_DAYS = 30;
+
+export const DEFAULT_PERIOD: PeriodSelection = { kind: 'days', days: DEFAULT_PERIOD_DAYS };
 
 /** The churn chart's unit. Shares by default: "what kind of work is this" is the usual question. */
 export type ChurnUnit = 'shares' | 'lines';
 
 export interface ChartViewState {
-  days: number;
+  period: PeriodSelection;
   /**
    * The granularity the viewer chose, or `undefined` for the one derived from the period.
    *
@@ -50,7 +59,7 @@ export interface ChartViewState {
 
 /** What a control may change. Anything omitted is carried through unchanged. */
 export type ChartViewChange = Partial<{
-  days: number;
+  period: PeriodSelection;
   granularity: Granularity | undefined;
   churn: ChurnUnit;
   authors: readonly string[] | undefined;
@@ -65,22 +74,43 @@ export interface ChartViewQuery {
   team?: string;
 }
 
-export function parsePeriodDays(value: string | undefined): number {
+/**
+ * The period a URL names. `all` is a value like any other; anything unrecognized falls back to the
+ * 30-day default rather than erroring, so a hand-edited link degrades to a valid view.
+ *
+ * This stays pure and synchronous: an all-time selection is a *choice*, and turning it into a range
+ * is a read of the database that only a server component can do (design D1).
+ */
+export function parsePeriodSelection(value: string | undefined): PeriodSelection {
+  if (value === 'all') return ALL_TIME;
   const parsed = Number.parseInt(value ?? '', 10);
   return PERIOD_OPTIONS.includes(parsed as (typeof PERIOD_OPTIONS)[number])
-    ? parsed
-    : DEFAULT_PERIOD_DAYS;
+    ? { kind: 'days', days: parsed }
+    : DEFAULT_PERIOD;
+}
+
+/** The parameter a selection is written back as. */
+export function periodParam(selection: PeriodSelection): string {
+  return selection.kind === 'all' ? 'all' : String(selection.days);
 }
 
 /**
  * The chart granularity, defaulting to whatever gives a readable number of buckets for the
  * selected period. Changing it re-buckets the same period; it never changes the period itself
  * (spec: "A viewer changes granularity").
+ *
+ * Derived from the selection rather than from the resolved day count, so it stays pure — all time
+ * has no day count until the server has read one, and a chart that opened on days across several
+ * years would not be a chart (design D3).
  */
-export function parseGranularity(value: string | undefined, days: number): Granularity {
+export function parseGranularity(
+  value: string | undefined,
+  selection: PeriodSelection,
+): Granularity {
   if (GRANULARITY_OPTIONS.includes(value as Granularity)) return value as Granularity;
-  if (days <= 14) return 'day';
-  if (days <= 120) return 'week';
+  if (selection.kind === 'all') return 'month';
+  if (selection.days <= 14) return 'day';
+  if (selection.days <= 120) return 'week';
   return 'month';
 }
 
@@ -91,7 +121,7 @@ export function parseGranularity(value: string | undefined, days: number): Granu
  * accidentally link to the team view.
  */
 export class ChartView {
-  readonly days: number;
+  readonly period: PeriodSelection;
   readonly churn: ChurnUnit;
   readonly authors: readonly string[] | undefined;
   readonly team: string | undefined;
@@ -102,7 +132,7 @@ export class ChartView {
     readonly basePath: string,
     state: ChartViewState,
   ) {
-    this.days = state.days;
+    this.period = state.period;
     this.chosenGranularity = state.granularity;
     this.churn = state.churn;
     this.authors = state.authors;
@@ -111,7 +141,7 @@ export class ChartView {
 
   /** The granularity to bucket by: the viewer's choice, or the default for the period. */
   get granularity(): Granularity {
-    return this.chosenGranularity ?? parseGranularity(undefined, this.days);
+    return this.chosenGranularity ?? parseGranularity(undefined, this.period);
   }
 
   /** True when the churn chart is showing absolute line counts rather than shares. */
@@ -122,7 +152,7 @@ export class ChartView {
   /** The same state with `changes` applied. */
   with(changes: ChartViewChange): ChartView {
     return new ChartView(this.basePath, {
-      days: changes.days ?? this.days,
+      period: changes.period ?? this.period,
       granularity: 'granularity' in changes ? changes.granularity : this.chosenGranularity,
       churn: changes.churn ?? this.churn,
       authors: 'authors' in changes ? changes.authors : this.authors,
@@ -159,7 +189,7 @@ export class ChartView {
   href(changes: ChartViewChange = {}): string {
     const next = this.with(changes);
     const params = new URLSearchParams();
-    if (next.days !== DEFAULT_PERIOD_DAYS) params.set('period', String(next.days));
+    if (!samePeriod(next.period, DEFAULT_PERIOD)) params.set('period', periodParam(next.period));
     if (next.team !== undefined) params.set('team', next.team);
     // Only a chosen granularity is carried. An unchosen one re-derives for the new period, which
     // is what keeps a seven-day view from opening at month granularity as a single bucket.
@@ -180,7 +210,9 @@ export class ChartView {
    * pull request list, which shares those two and has its own filters besides.
    */
   drillThrough(path: string, extra: Record<string, string | undefined> = {}): string {
-    const params = new URLSearchParams({ period: String(this.days) });
+    // The selection, not a day count: a bucket drill-through out of an all-time chart that
+    // stringified a number would silently land the list on 30 days (design D1).
+    const params = new URLSearchParams({ period: periodParam(this.period) });
     if (this.team !== undefined) params.set('team', this.team);
     for (const [key, value] of Object.entries(extra)) {
       if (value !== undefined) params.set(key, value);
@@ -195,9 +227,8 @@ export function chartView(
   query: ChartViewQuery,
   defaults: { team?: string } = {},
 ): ChartView {
-  const days = parsePeriodDays(query.period);
   return new ChartView(basePath, {
-    days,
+    period: parsePeriodSelection(query.period),
     granularity: GRANULARITY_OPTIONS.includes(query.granularity as Granularity)
       ? (query.granularity as Granularity)
       : undefined,

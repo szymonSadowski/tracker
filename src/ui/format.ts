@@ -98,6 +98,48 @@ export function trend(
 
 export const PERIOD_OPTIONS = [7, 30, 90] as const;
 
+/**
+ * What a viewer chose, rather than how long it is.
+ *
+ * All time has no length: it resolves at request time to the earliest activity the workspace holds,
+ * which is a read of the database and cannot happen where a URL is parsed. A sentinel day count
+ * (`0`, `Infinity`) would keep every signature and silently produce garbage everywhere `days` is
+ * used arithmetically — the period label, the granularity thresholds, `periodOfDays` — with nothing
+ * to make the compiler point at them (design D1).
+ */
+export type PeriodSelection = { kind: 'days'; days: number } | { kind: 'all' };
+
+export const ALL_TIME: PeriodSelection = { kind: 'all' };
+
+/** Two selections naming the same period. */
+export function samePeriod(a: PeriodSelection, b: PeriodSelection): boolean {
+  return a.kind === 'all' ? b.kind === 'all' : b.kind === 'days' && a.days === b.days;
+}
+
+/**
+ * The choices the period control offers, each with its own label — "7 days" and "All time" are not
+ * the same sentence with a different number in it, so a chip renders the label rather than
+ * assembling one.
+ */
+export const PERIOD_CHOICES: readonly { selection: PeriodSelection; label: string }[] = [
+  ...PERIOD_OPTIONS.map((days) => ({
+    selection: { kind: 'days', days } as PeriodSelection,
+    label: `${days} days`,
+  })),
+  { selection: ALL_TIME, label: 'All time' },
+];
+
+/**
+ * What the surface says the active period is. All time has no length to state, so it states where
+ * it resolved to instead — the range moves as coverage extends, and a viewer should be able to see
+ * that it did (spec: "the surface states the range that all time resolved to").
+ */
+export function periodLabel(selection: PeriodSelection, resolved: { start: Date }): string {
+  return selection.kind === 'all'
+    ? `All time — from ${formatDay(resolved.start)}`
+    : `Showing the last ${selection.days} days`;
+}
+
 export const GRANULARITY_OPTIONS = ['day', 'week', 'month'] as const;
 
 export type Granularity = (typeof GRANULARITY_OPTIONS)[number];

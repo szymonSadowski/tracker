@@ -324,12 +324,15 @@ describe('the work mix surface', () => {
 
 describe('granularity', () => {
   it('re-buckets without changing the period, and defaults to the period’s own scale', () => {
-    expect(parseGranularity('month', 30)).toBe('month');
-    expect(parseGranularity(undefined, 7)).toBe('day');
-    expect(parseGranularity(undefined, 30)).toBe('week');
-    expect(parseGranularity(undefined, 365)).toBe('month');
+    const days = (value: number) => ({ kind: 'days', days: value }) as const;
+
+    expect(parseGranularity('month', days(30))).toBe('month');
+    expect(parseGranularity(undefined, days(7))).toBe('day');
+    expect(parseGranularity(undefined, days(30))).toBe('week');
+    expect(parseGranularity(undefined, days(365))).toBe('month');
+    expect(parseGranularity(undefined, { kind: 'all' })).toBe('month');
     // An unrecognised value falls back rather than erroring.
-    expect(parseGranularity('fortnight', 30)).toBe('week');
+    expect(parseGranularity('fortnight', days(30))).toBe('week');
   });
 });
 
