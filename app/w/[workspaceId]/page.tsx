@@ -4,6 +4,8 @@ import { db } from '@/db/client';
 import { workspaceScope } from '@/db/scope';
 import { loadWorkspacePage } from '@/ui/page-access';
 import {
+  allTimePeriod,
+  floorToBucket,
   periodOfDays,
   teamMetrics,
   unassignedActivity,
@@ -17,18 +19,13 @@ import {
   ColdStart,
   CoverageNotice,
   DataCompleteness,
+  HistoryDepthNotice,
   MetricCard,
   PeriodSelector,
   Section,
   SizeDistribution,
 } from '@/ui/components';
-import {
-  coverageNote,
-  formatCount,
-  formatDuration,
-  formatNumber,
-  PERIOD_OPTIONS,
-} from '@/ui/format';
+import { coverageNote, formatCount, formatDuration, formatNumber, periodLabel } from '@/ui/format';
 import { chartView } from '@/ui/view-state';
 import { GranularitySelector } from '@/ui/charts';
 import {
@@ -85,17 +82,22 @@ export default async function TeamViewPage({
   const { access } = await loadWorkspacePage(workspaceId);
   const scope = workspaceScope(db(), workspaceId);
 
-  // Independent of one another, so issued together (design.md D2).
-  const [installation, repositories, status, teams] = await Promise.all([
+  // One reading of the URL, and the source of every link below (see `ui/view-state`).
+  const view = chartView(`/w/${workspaceId}`, query);
+  // Independent of one another, so issued together (design.md D2). Resolving all time is one more
+  // scoped read rather than an await before the round trip (design D4).
+  const [installation, repositories, status, teams, resolved] = await Promise.all([
     installationForWorkspace(db(), workspaceId),
     listRepositories(db(), workspaceId, { inScopeOnly: true }),
     syncStatus(db(), workspaceId),
     listTeams(scope),
+    view.period.kind === 'all'
+      ? allTimePeriod(scope, { repositoryIds: access.visibleRepositoryIds })
+      : Promise.resolve(periodOfDays(view.period.days)),
   ]);
-  // One reading of the URL, and the source of every link below (see `ui/view-state`).
-  const view = chartView(`/w/${workspaceId}`, query);
-  const days = view.days;
-  const period = periodOfDays(days);
+  // Floored to the granularity's bucket boundary, so a long series does not open on a partial
+  // bucket that reads as a dip (design D2).
+  const period = resolved === null ? null : floorToBucket(resolved, view.granularity);
   const isOwner = access.role === 'owner';
   const appSlug = loadConfig().github.appSlug;
 
@@ -150,6 +152,23 @@ export default async function TeamViewPage({
         >
           The installation is connected but no repository is in scope, so no pull requests are being
           ingested.
+        </ColdStart>
+      </main>
+    );
+  }
+
+  /**
+   * All time resolved to nothing: the scope holds no pull request at all. That is a cold start, not
+   * a period in which nothing happened (spec: "All time in a workspace with no coverage at all").
+   */
+  if (period === null) {
+    return (
+      <main>
+        <h1>Team</h1>
+        <DataCompleteness {...status} isOwner={isOwner} />
+        <ColdStart title="No pull request history yet">
+          All time covers the history this workspace holds, and nothing has been ingested yet for
+          the repositories visible to you. Metrics appear here as soon as the first sync completes.
         </ColdStart>
       </main>
     );
@@ -320,9 +339,9 @@ export default async function TeamViewPage({
       ) : null}
 
       <PeriodSelector
-        days={days}
-        options={PERIOD_OPTIONS}
-        hrefFor={(option) => chartState.href({ days: option })}
+        selection={view.period}
+        label={periodLabel(view.period, period)}
+        hrefFor={(option) => chartState.href({ period: option })}
       />
 
       <DataCompleteness {...status} isOwner={isOwner} />
@@ -332,6 +351,14 @@ export default async function TeamViewPage({
         historySyncing={status.historySyncing}
         historySyncHref={isOwner ? `/w/${workspaceId}/settings` : undefined}
       />
+      {view.period.kind === 'all' ? (
+        <HistoryDepthNotice
+          coverage={status.coverage}
+          repositoryIds={access.visibleRepositoryIds}
+          historySyncing={status.historySyncing}
+          historySyncHref={isOwner ? `/w/${workspaceId}/settings` : undefined}
+        />
+      ) : null}
 
       <div className="cards">
         <Card

@@ -3,21 +3,25 @@ import { db } from '@/db/client';
 import { workspaceScope } from '@/db/scope';
 import { loadWorkspacePage } from '@/ui/page-access';
 import {
+  allTimePeriod,
+  countPullRequests,
+  DEFAULT_PAGE_SIZE,
   listPullRequests,
   parseBucketWindow,
   periodOfDays,
   type MetricScope,
+  type PullRequestFilters,
 } from '@/analysis/aggregate';
 import { listTeams, listRoster } from '@/teams/store';
 import { insightState } from '@/insights/store';
 import { COMPLEXITY_BANDS } from '@/insights/model';
 import { syncStatus } from '@/repositories/store';
-import { CoverageNotice, PeriodSelector } from '@/ui/components';
+import { ColdStart, CoverageNotice, HistoryDepthNotice, PeriodSelector } from '@/ui/components';
 import { SyncRepositoryButton } from './sync-repository';
 import { requestInsightAction } from './actions';
 import { overrideComplexityAction } from '../settings/actions';
-import { formatDate, formatDuration, PERIOD_OPTIONS, UNAVAILABLE } from '@/ui/format';
-import { parsePeriodDays } from '@/ui/view-state';
+import { formatDate, formatDuration, periodLabel, UNAVAILABLE } from '@/ui/format';
+import { parsePeriodSelection, periodParam } from '@/ui/view-state';
 import { complexityDisplay } from '@/surfaces/pull-request-row';
 import { availabilityDescription } from '@/surfaces/ai-availability';
 /**
@@ -48,6 +52,8 @@ export default async function PullRequestsPage({
     workType?: string;
     /** A complexity band, from the distribution chart or the filter row. */
     complexity?: string;
+    /** 1-based page through the matching set. */
+    page?: string;
   }>;
 }) {
   const { workspaceId } = await params;
@@ -55,14 +61,15 @@ export default async function PullRequestsPage({
   const { access } = await loadWorkspacePage(workspaceId);
   const scope = workspaceScope(db(), workspaceId);
 
-  const days = parsePeriodDays(query.period);
+  const selection = parsePeriodSelection(query.period);
   /**
    * A drill-through from a chart carries the bucket's own boundaries. They narrow the period
    * rather than replacing it, so the list is exactly the set the bucket was computed from
    * (spec: analytics-dashboard "A viewer drills into a phase").
    */
   const bucket = parseBucketWindow(query.from, query.to);
-  const period = bucket ?? periodOfDays(days);
+  // A page past the end is empty rather than an error (spec: "A page beyond the last one").
+  const requestedPage = Math.max(1, Number.parseInt(query.page ?? '', 10) || 1);
 
   // A repository filter can only narrow what the viewer may already see.
   const repositoryIds = query.repository
@@ -73,30 +80,62 @@ export default async function PullRequestsPage({
   const selectedRepository = access.visibleRepositories.find((r) => r.id === query.repository);
 
   const state = query.state === 'open' || query.state === 'closed' ? query.state : 'merged';
+  const complexity = COMPLEXITY_BANDS.includes(query.complexity as never)
+    ? query.complexity
+    : undefined;
+  // None of these depends on another, so they go together rather than one after another
+  // (design.md D2), resolving all time among them rather than before them (design D4).
+  // `insightState` is a read of stored counts and configuration — opening this page never triggers
+  // generation (spec: ai-provider "All AI work is asynchronous").
+  const [status, teams, roster, insights, resolved] = await Promise.all([
+    syncStatus(db(), workspaceId),
+    listTeams(scope),
+    listRoster(scope),
+    insightState(db(), workspaceId),
+    bucket
+      ? Promise.resolve(bucket)
+      : selection.kind === 'all'
+        ? allTimePeriod(scope, { repositoryIds })
+        : Promise.resolve(periodOfDays(selection.days)),
+  ]);
+
+  /**
+   * All time over a scope that holds nothing at all: a cold start rather than an empty range
+   * presented as a period in which nothing happened (spec: "All time in a workspace with no
+   * coverage at all").
+   */
+  if (resolved === null) {
+    return (
+      <main>
+        <h1>Pull requests</h1>
+        <ColdStart title="No pull request history yet">
+          All time covers the history this workspace holds, and nothing has been ingested yet for
+          the repositories visible to you.
+        </ColdStart>
+      </main>
+    );
+  }
+
+  const period = resolved;
   const filter: MetricScope = {
     period,
     repositoryIds,
     teamId: query.team ?? null,
     contributorId: query.author,
   };
-  const complexity = COMPLEXITY_BANDS.includes(query.complexity as never)
-    ? query.complexity
-    : undefined;
-  // None of these depends on another, so they go together rather than one after another
-  // (design.md D2). `insightState` is a read of stored counts and configuration — opening this
-  // page never triggers generation (spec: ai-provider "All AI work is asynchronous").
-  const [status, teams, roster, pullRequests, insights] = await Promise.all([
-    syncStatus(db(), workspaceId),
-    listTeams(scope),
-    listRoster(scope),
-    listPullRequests(scope, filter, {
-      merged: state === 'merged',
-      state,
-      workType: query.workType,
-      complexity,
-    }),
-    insightState(db(), workspaceId),
+  // One shape for both queries, so the total can never disagree with the rows (design D5).
+  const filters: PullRequestFilters = {
+    merged: state === 'merged',
+    state,
+    workType: query.workType,
+    complexity,
+  };
+  const [pullRequests, total] = await Promise.all([
+    listPullRequests(scope, filter, { ...filters, page: requestedPage }),
+    countPullRequests(scope, filter, filters),
   ]);
+  const pageCount = Math.max(1, Math.ceil(total / DEFAULT_PAGE_SIZE));
+  const firstShown = (requestedPage - 1) * DEFAULT_PAGE_SIZE + 1;
 
   /**
    * The three states a row's complexity can be in are not the same thing and are not shown the
@@ -106,14 +145,22 @@ export default async function PullRequestsPage({
    */
   const insightsRunning = insights.availability === 'running';
 
+  /**
+   * Every link on this page, so a filter, a period, or a page can be changed without dropping the
+   * rest (spec: "the next page is drawn from the same filtered set with every filter still
+   * applied"). Changing a filter returns to the first page: what page 7 held under the old filter
+   * is not a question with an answer.
+   */
   const link = (overrides: Record<string, string | undefined>) => {
     const next = new URLSearchParams({
-      period: String(days),
+      period: periodParam(selection),
       ...(query.team ? { team: query.team } : {}),
       ...(query.repository ? { repository: query.repository } : {}),
       ...(query.author ? { author: query.author } : {}),
       ...(state !== 'merged' ? { state } : {}),
       ...(complexity ? { complexity } : {}),
+      ...(query.workType ? { workType: query.workType } : {}),
+      ...(bucket && query.from && query.to ? { from: query.from, to: query.to } : {}),
     });
     for (const [key, value] of Object.entries(overrides)) {
       if (value === undefined) next.delete(key);
@@ -125,20 +172,32 @@ export default async function PullRequestsPage({
   return (
     <main>
       <h1>Pull requests</h1>
+      {/*
+        The total matching the filters, not how many rows this page happens to hold — the count
+        that used to be here was `pullRequests.length`, which read as the number of matches while
+        silently meaning "up to 200" (spec: "states how many pull requests match").
+      */}
       <p className="muted">
-        {pullRequests.length} pull request{pullRequests.length === 1 ? '' : 's'}
+        {total} pull request{total === 1 ? '' : 's'}
         {query.team ? ` for ${teams.find((team) => team.id === query.team)?.name ?? 'team'}` : ''}
         {query.workType ? ` classified as ${query.workType.replace('_', ' ')}` : ''}
         {complexity ? ` of ${complexity} complexity` : ''}{' '}
-        {bucket ? `in ${bucket.label}` : `in the last ${days} days`}
+        {bucket
+          ? `in ${bucket.label}`
+          : selection.kind === 'all'
+            ? `over all time, from ${formatDate(period.start)}`
+            : `in the last ${selection.days} days`}
+        {total > pullRequests.length && pullRequests.length > 0
+          ? ` · showing ${firstShown}–${firstShown + pullRequests.length - 1}`
+          : ''}
       </p>
 
       {/* Through `link`, so choosing a period keeps the team, repository, author, state and
-          complexity filters rather than clearing them. */}
+          complexity filters rather than clearing them. A period change starts again at page one. */}
       <PeriodSelector
-        days={days}
-        options={PERIOD_OPTIONS}
-        hrefFor={(option) => link({ period: String(option) })}
+        selection={selection}
+        label={periodLabel(selection, period)}
+        hrefFor={(option) => link({ period: periodParam(option), page: undefined })}
       />
       <CoverageNotice
         periodStart={period.start}
@@ -146,6 +205,14 @@ export default async function PullRequestsPage({
         historySyncing={status.historySyncing}
         historySyncHref={access.role === 'owner' ? `/w/${workspaceId}/settings` : undefined}
       />
+      {selection.kind === 'all' && !bucket ? (
+        <HistoryDepthNotice
+          coverage={status.coverage}
+          repositoryIds={repositoryIds}
+          historySyncing={status.historySyncing}
+          historySyncHref={access.role === 'owner' ? `/w/${workspaceId}/settings` : undefined}
+        />
+      ) : null}
 
       <div className="period">
         <span className="muted">State:</span>
@@ -271,7 +338,19 @@ export default async function PullRequestsPage({
       )}
 
       {pullRequests.length === 0 ? (
-        <p className="notice">No pull requests match these filters in this period.</p>
+        /*
+         * A page past the end is a page with nothing on it, not a failure — and it says how to get
+         * back to one that exists (spec: "A page beyond the last one is requested").
+         */
+        requestedPage > pageCount && total > 0 ? (
+          <p className="notice">
+            There is no page {requestedPage}; this set has {pageCount} page
+            {pageCount === 1 ? '' : 's'}.{' '}
+            <Link href={link({ page: undefined })}>Back to the first page</Link>
+          </p>
+        ) : (
+          <p className="notice">No pull requests match these filters in this period.</p>
+        )
       ) : (
         // Below the table's own minimum this box scrolls, so the page never does.
         <div className="table-scroll">
@@ -376,6 +455,29 @@ export default async function PullRequestsPage({
           </table>
         </div>
       )}
+
+      {/*
+        Paging, through `link` like every other control here, so advancing a page carries the
+        period, team, repository, author, state, work type and complexity with it (spec: "A viewer
+        moves to the next page").
+      */}
+      {pageCount > 1 ? (
+        <div className="period">
+          <span className="muted">
+            Page {Math.min(requestedPage, pageCount)} of {pageCount}
+          </span>
+          {requestedPage > 1 ? (
+            <Link className="chip" href={link({ page: String(requestedPage - 1) })}>
+              Previous
+            </Link>
+          ) : null}
+          {requestedPage < pageCount ? (
+            <Link className="chip" href={link({ page: String(requestedPage + 1) })}>
+              Next
+            </Link>
+          ) : null}
+        </div>
+      ) : null}
     </main>
   );
 }

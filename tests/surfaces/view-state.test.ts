@@ -7,25 +7,34 @@
  * itself, once, for every control.
  */
 import { describe, expect, it } from 'vitest';
-import { chartView, parseGranularity, parsePeriodDays } from '../../src/ui/view-state';
+import { chartView, parseGranularity, parsePeriodSelection } from '../../src/ui/view-state';
+import { ALL_TIME } from '../../src/ui/format';
 
 const base = '/w/ws-1';
+const days = (value: number) => ({ kind: 'days', days: value }) as const;
 
 describe('reading the state', () => {
   it('falls back to 30 days for anything that is not an offered period', () => {
-    expect(parsePeriodDays('7')).toBe(7);
-    expect(parsePeriodDays('90')).toBe(90);
-    expect(parsePeriodDays('365')).toBe(30);
-    expect(parsePeriodDays(undefined)).toBe(30);
-    expect(parsePeriodDays('; DROP TABLE')).toBe(30);
+    expect(parsePeriodSelection('7')).toEqual(days(7));
+    expect(parsePeriodSelection('90')).toEqual(days(90));
+    expect(parsePeriodSelection('365')).toEqual(days(30));
+    expect(parsePeriodSelection(undefined)).toEqual(days(30));
+    expect(parsePeriodSelection('; DROP TABLE')).toEqual(days(30));
+  });
+
+  it('reads all time as a period rather than as a rejected day count', () => {
+    expect(parsePeriodSelection('all')).toEqual(ALL_TIME);
   });
 
   it('picks a granularity that gives a readable number of buckets for the period', () => {
-    expect(parseGranularity(undefined, 7)).toBe('day');
-    expect(parseGranularity(undefined, 30)).toBe('week');
-    expect(parseGranularity(undefined, 365)).toBe('month');
+    expect(parseGranularity(undefined, days(7))).toBe('day');
+    expect(parseGranularity(undefined, days(30))).toBe('week');
+    expect(parseGranularity(undefined, days(365))).toBe('month');
+    // Day granularity across the life of a repository is not a chart, so all time derives month.
+    expect(parseGranularity(undefined, ALL_TIME)).toBe('month');
     // An explicit choice re-buckets the same period; it never changes the period itself.
-    expect(parseGranularity('month', 7)).toBe('month');
+    expect(parseGranularity('month', days(7))).toBe('month');
+    expect(parseGranularity('day', ALL_TIME)).toBe('day');
   });
 
   it('distinguishes an unchosen author selection from an empty one', () => {
@@ -57,7 +66,7 @@ describe('every control carries the whole state', () => {
   });
 
   it('keeps the granularity, churn unit and authors when the period changes', () => {
-    const href = view.href({ days: 7 });
+    const href = view.href({ period: days(7) });
 
     expect(href).toContain('period=7');
     expect(href).toContain('granularity=day');
@@ -83,7 +92,7 @@ describe('every control carries the whole state', () => {
 
   it('links back to its own surface, not another', () => {
     // A control on the personal view cannot link to the team view by forgetting a base path.
-    expect(chartView('/w/ws-1/me', {}).href({ days: 7 })).toBe('/w/ws-1/me?period=7');
+    expect(chartView('/w/ws-1/me', {}).href({ period: days(7) })).toBe('/w/ws-1/me?period=7');
   });
 });
 
@@ -124,6 +133,27 @@ describe('the author selection', () => {
 describe('the links a surface produces', () => {
   it('omits a field the viewer never chose, so a shared link says only what it means', () => {
     expect(chartView(base, {}).href()).toBe(base);
+  });
+
+  it('round-trips all time through a link and back out of it', () => {
+    const href = chartView(base, {}).href({ period: ALL_TIME });
+
+    expect(href).toContain('period=all');
+    expect(chartView(base, { period: 'all' }).period).toEqual(ALL_TIME);
+    // Only a chosen granularity is carried, so all time still derives month on the way back in.
+    expect(chartView(base, { period: 'all' }).granularity).toBe('month');
+  });
+
+  it('carries all time into a drill-through rather than landing it on 30 days', () => {
+    // The defect this guards: a stringified day count sent a bucket drill-through off an all-time
+    // chart to the 30-day list, silently.
+    const href = chartView(base, { period: 'all' }).drillThrough('/w/ws-1/pulls', {
+      from: '2024-01-01',
+      to: '2024-02-01',
+    });
+
+    expect(href).toContain('period=all');
+    expect(href).toContain('from=2024-01-01');
   });
 
   it('carries period and team into a drill-through, plus that surface’s own filters', () => {

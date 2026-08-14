@@ -15,6 +15,7 @@ import { observedStatus, reclaimBefore, unclaimedClause } from '../db/claim-wind
 import { outstandingRequestClause } from '../jobs/requests';
 import type { WorkspaceScope } from '../db/scope';
 import type { SizeBucket } from './metrics';
+import type { Granularity } from './series';
 
 export interface Period {
   start: Date;
@@ -28,6 +29,57 @@ export function periodOfDays(days: number, now: Date = new Date()): Period {
     end: now,
     label: `Last ${days} days`,
   };
+}
+
+/**
+ * The range an all-time selection resolves to: from the earliest activity the viewer's scope
+ * actually holds, to now. `null` when the scope holds nothing at all, so the surface can present
+ * its cold start rather than an empty range (spec: "All time in a workspace with no coverage at
+ * all").
+ *
+ * Derived from the analysis rows rather than from `repositories.history_covered_from`, which is a
+ * different question and answers it differently: a repository walked to its first pull request
+ * records `history_complete` with no `covered_from` and so bounds nothing, and
+ * `syncStatus().coverageStart` is deliberately the *latest* fully-covered point rather than the
+ * earliest data held. The `MIN` over analysis rows is exact by construction, and never claims a
+ * range the surfaces cannot draw (design D2).
+ *
+ * Re-read per request, so a history sync that extends coverage moves the range on the next reload.
+ */
+export async function allTimePeriod(
+  scope: WorkspaceScope,
+  options: { repositoryIds: readonly string[]; now?: Date },
+): Promise<Period | null> {
+  if (options.repositoryIds.length === 0) return null;
+  const { rows } = await scope.query<{ start: Date | null }>(
+    `SELECT MIN(COALESCE(a.merged_at, a.opened_at)) AS start
+       FROM pr_analysis a
+      WHERE a.workspace_id = :workspace
+        AND a.repository_id = ANY($1::uuid[])`,
+    [[...options.repositoryIds]],
+  );
+  const start = rows[0]?.start ?? null;
+  if (start === null) return null;
+  return { start, end: options.now ?? new Date(), label: 'All time' };
+}
+
+/**
+ * The same period with its start moved back to the granularity's bucket boundary, so a series does
+ * not open on a partial bucket that reads as a dip (design D2). Flooring only ever widens the
+ * range, so it can include rows but never drop them — at all time there are none to include, and
+ * what it buys is a first bucket aligned with every other one.
+ */
+export function floorToBucket(period: Period, granularity: Granularity): Period {
+  const from = period.start;
+  const start =
+    granularity === 'month'
+      ? new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), 1))
+      : new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate()));
+  if (granularity === 'week') {
+    // Monday, as `date_trunc('week', …)` reads it.
+    start.setUTCDate(start.getUTCDate() - ((start.getUTCDay() + 6) % 7));
+  }
+  return { ...period, start };
 }
 
 /**
@@ -319,52 +371,93 @@ export interface PullRequestListItem {
   insightRequested: boolean;
 }
 
+export const DEFAULT_PAGE_SIZE = 50;
+
 /**
- * The pull requests behind a metric. Called with the same `MetricScope` the aggregate used, it
- * returns exactly that input set.
+ * The filters the list applies on top of the shared predicate. One shape, so `listPullRequests` and
+ * `countPullRequests` cannot end up filtering differently — a total that disagreed with the rows
+ * would be worse than no total (design D5).
  */
-export async function listPullRequests(
-  scope: WorkspaceScope,
-  filter: MetricScope,
-  options: {
-    merged?: boolean;
-    limit?: number;
-    state?: 'open' | 'closed' | 'merged';
-    /** Narrows to one classified work type, for a work-mix segment drill-through. */
-    workType?: string;
-    /**
-     * Narrows to one complexity band, for a distribution segment drill-through. Pull requests
-     * without an insight are *excluded* rather than treated as low: absence is not a value
-     * (spec: analytics-dashboard "A viewer filters by complexity").
-     */
-    complexity?: string;
-    /** Injectable so a test can age a claim past its TTL without waiting a day. */
-    now?: Date;
-  } = {},
-): Promise<PullRequestListItem[]> {
-  const predicate = buildPredicate(filter, { merged: options.merged ?? true });
-  const params = [...predicate.params];
+export interface PullRequestFilters {
+  merged?: boolean;
+  state?: 'open' | 'closed' | 'merged';
+  /** Narrows to one classified work type, for a work-mix segment drill-through. */
+  workType?: string;
+  /**
+   * Narrows to one complexity band, for a distribution segment drill-through. Pull requests
+   * without an insight are *excluded* rather than treated as low: absence is not a value
+   * (spec: analytics-dashboard "A viewer filters by complexity").
+   */
+  complexity?: string;
+}
+
+/** The list's filters as SQL, appended to `buildPredicate`'s output. */
+function listClauses(filters: PullRequestFilters, params: unknown[]): string {
   let extra = '';
-  if (options.state) {
-    params.push(options.state);
-    extra = ` AND a.pr_state = $${params.length}`;
+  if (filters.state) {
+    params.push(filters.state);
+    extra += ` AND a.pr_state = $${params.length}`;
   }
-  if (options.workType) {
-    params.push(options.workType);
+  if (filters.workType) {
+    params.push(filters.workType);
     extra += ` AND EXISTS (SELECT 1 FROM pr_classifications k
                             WHERE k.workspace_id = a.workspace_id
                               AND k.pull_request_id = a.pull_request_id
                               AND k.status = 'classified'
                               AND k.work_type = $${params.length})`;
   }
-  if (options.complexity) {
-    params.push(options.complexity);
+  if (filters.complexity) {
+    params.push(filters.complexity);
     extra += ` AND EXISTS (SELECT 1 FROM pr_insights i
                             WHERE i.workspace_id = a.workspace_id
                               AND i.pull_request_id = a.pull_request_id
                               AND i.status = 'insighted'
                               AND i.complexity_band = $${params.length})`;
   }
+  return extra;
+}
+
+/**
+ * How many pull requests match — the total the list pages through, run through the same predicate
+ * and the same list filters as the rows themselves (design D5).
+ */
+export async function countPullRequests(
+  scope: WorkspaceScope,
+  filter: MetricScope,
+  filters: PullRequestFilters = {},
+): Promise<number> {
+  const predicate = buildPredicate(filter, { merged: filters.merged ?? true });
+  const params = [...predicate.params];
+  const extra = listClauses(filters, params);
+  const { rows } = await scope.query<{ total: number }>(
+    `SELECT count(*)::int AS total FROM pr_analysis a WHERE ${predicate.sql}${extra}`,
+    params,
+  );
+  return rows[0]?.total ?? 0;
+}
+
+/**
+ * The pull requests behind a metric. Called with the same `MetricScope` the aggregate used, it
+ * returns exactly that input set.
+ *
+ * Paged rather than capped: the old 200-row ceiling was invisible, and over a long range it
+ * silently dropped matching pull requests (spec: "A page SHALL NOT silently omit matching pull
+ * requests").
+ */
+export async function listPullRequests(
+  scope: WorkspaceScope,
+  filter: MetricScope,
+  options: PullRequestFilters & {
+    /** 1-based. A page past the end is empty rather than an error (spec). */
+    page?: number;
+    pageSize?: number;
+    /** Injectable so a test can age a claim past its TTL without waiting a day. */
+    now?: Date;
+  } = {},
+): Promise<PullRequestListItem[]> {
+  const predicate = buildPredicate(filter, { merged: options.merged ?? true });
+  const params = [...predicate.params];
+  const extra = listClauses(options, params);
   // Two horizons, one per dispatch kind, chosen per row by the kind stored on the claim (design
   // D14). A synchronous run cannot outlive the pass that dispatched it, so its claim expires in an
   // hour; a batch's keeps the day it may legitimately need.
@@ -373,8 +466,11 @@ export async function listPullRequests(
   const syncTtlParam = `$${params.length}`;
   params.push(horizons.batch);
   const claimTtlParam = { sync: syncTtlParam, batch: `$${params.length}` };
-  params.push(options.limit ?? 200);
+  const pageSize = Math.max(1, options.pageSize ?? DEFAULT_PAGE_SIZE);
+  params.push(pageSize);
   const limitParam = `$${params.length}`;
+  params.push((Math.max(1, options.page ?? 1) - 1) * pageSize);
+  const offsetParam = `$${params.length}`;
 
   const { rows } = await scope.query<{
     id: string;
@@ -423,8 +519,10 @@ export async function listPullRequests(
        LEFT JOIN pr_insights i
          ON i.workspace_id = a.workspace_id AND i.pull_request_id = a.pull_request_id
       WHERE ${predicate.sql}${extra}
-      ORDER BY COALESCE(a.merged_at, a.opened_at) DESC
-      LIMIT ${limitParam}`,
+      -- The pull request id breaks ties, so two rows sharing a timestamp cannot swap places
+      -- between two pages and be listed twice or not at all (design D5).
+      ORDER BY COALESCE(a.merged_at, a.opened_at) DESC, a.pull_request_id DESC
+      LIMIT ${limitParam} OFFSET ${offsetParam}`,
     params,
   );
 

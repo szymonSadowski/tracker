@@ -6,9 +6,13 @@ import {
   coverageNote,
   formatDate,
   formatDay,
+  PERIOD_CHOICES,
   relativeTime,
+  samePeriod,
   UNAVAILABLE,
+  type PeriodSelection,
 } from './format';
+import { periodParam } from './view-state';
 import type { MetricSummary } from '../analysis/aggregate';
 import type { HistoryState } from '../repositories/store';
 
@@ -99,27 +103,34 @@ export function SizeDistribution({ distribution }: { distribution: Record<string
  * builds the link now (see `ui/view-state`), and this component only says which option is current.
  */
 export function PeriodSelector({
-  days,
-  options,
+  selection,
+  options = PERIOD_CHOICES,
+  label,
   hrefFor,
 }: {
-  days: number;
-  options: readonly number[];
-  hrefFor: (days: number) => string;
+  selection: PeriodSelection;
+  options?: readonly { selection: PeriodSelection; label: string }[];
+  /**
+   * What the resolved range is, stated on the surface. All time resolves against data the server
+   * read, so only the server can say where it begins (spec: "the surface states the range that all
+   * time resolved to, including its start date").
+   */
+  label: string;
+  hrefFor: (selection: PeriodSelection) => string;
 }) {
   return (
     <div className="period">
       <span className="muted">Period:</span>
       {options.map((option) => (
         <Link
-          key={option}
-          className={option === days ? 'chip chip-active' : 'chip'}
-          href={hrefFor(option)}
+          key={periodParam(option.selection)}
+          className={samePeriod(option.selection, selection) ? 'chip chip-active' : 'chip'}
+          href={hrefFor(option.selection)}
         >
-          {option} days
+          {option.label}
         </Link>
       ))}
-      <span className="period-label">Showing the last {days} days</span>
+      <span className="period-label">{label}</span>
     </div>
   );
 }
@@ -184,6 +195,51 @@ export function CoverageNotice({
     <p className="notice">
       This period begins before the data does. Pull requests are present from{' '}
       {formatDay(coverageStart)} onwards; anything earlier is missing rather than absent.{' '}
+      {historySyncing.length > 0 ? (
+        <>A history sync is already extending it.</>
+      ) : historySyncHref ? (
+        <Link href={historySyncHref}>Sync older history</Link>
+      ) : (
+        <>An owner can sync older history from settings.</>
+      )}
+    </p>
+  );
+}
+
+/**
+ * What all time does *not* reach.
+ *
+ * `CoverageNotice` compares the period's start against the workspace's coverage start, which is the
+ * right comparison for a fixed period and no comparison at all for this one: all time resolves to
+ * the earliest activity held, which is never earlier than coverage, so that notice can never fire
+ * for the ordinary case of a workspace whose history was simply never deepened. The question here
+ * is a different one — has each repository been walked back to its first pull request — and it is
+ * answered by `historyComplete` rather than by a date (spec: "All time on a workspace whose history
+ * was never deepened").
+ *
+ * Saying so is all this does. No ingestion is started by choosing a period or rendering a page.
+ */
+export function HistoryDepthNotice({
+  coverage,
+  repositoryIds,
+  historySyncing = [],
+  historySyncHref,
+}: {
+  coverage: readonly { id: string; fullName: string; historyComplete: boolean }[];
+  /** The repositories the viewer may see, so the notice describes their range and not another's. */
+  repositoryIds: readonly string[];
+  historySyncing?: HistorySyncProgress[];
+  historySyncHref?: string;
+}) {
+  const visible = new Set(repositoryIds);
+  const shallow = coverage.filter((entry) => visible.has(entry.id) && !entry.historyComplete);
+  if (shallow.length === 0) return null;
+  return (
+    <p className="notice">
+      All time covers the history ingested so far. {shallow.length} of {visible.size} repositor
+      {visible.size === 1 ? 'y has' : 'ies have'} not been read back to{' '}
+      {shallow.length === 1 ? 'its' : 'their'} first pull request, so earlier work exists on GitHub
+      and is missing here rather than absent.{' '}
       {historySyncing.length > 0 ? (
         <>A history sync is already extending it.</>
       ) : historySyncHref ? (

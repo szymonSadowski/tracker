@@ -3,6 +3,8 @@ import { db } from '@/db/client';
 import { workspaceScope } from '@/db/scope';
 import { loadWorkspacePage } from '@/ui/page-access';
 import {
+  allTimePeriod,
+  floorToBucket,
   listPullRequests,
   periodOfDays,
   previousPeriod,
@@ -15,6 +17,7 @@ import {
   Card,
   ColdStart,
   CoverageNotice,
+  HistoryDepthNotice,
   MetricCard,
   PeriodSelector,
   Section,
@@ -23,7 +26,7 @@ import {
   formatCount,
   formatDate,
   formatDuration,
-  PERIOD_OPTIONS,
+  periodLabel,
   trend,
   UNAVAILABLE,
 } from '@/ui/format';
@@ -76,12 +79,34 @@ export default async function PersonalPage({
     granularity: granularityParam,
     churn: churnParam,
   });
-  const days = view.days;
-  const period = periodOfDays(days);
-  const [contributor, status] = await Promise.all([
+  // Resolving all time goes with the other reads rather than before them (design D4).
+  const [contributor, status, resolved] = await Promise.all([
     contributorForUser(db(), workspaceId, session.user),
     syncStatus(db(), workspaceId),
+    view.period.kind === 'all'
+      ? allTimePeriod(scope, { repositoryIds: access.visibleRepositoryIds })
+      : Promise.resolve(periodOfDays(view.period.days)),
   ]);
+
+  /**
+   * All time over a scope that holds nothing at all is a cold start, not an empty range
+   * (spec: "All time in a workspace with no coverage at all").
+   */
+  if (resolved === null) {
+    return (
+      <main>
+        <h1>My work</h1>
+        <ColdStart title="No pull request history yet">
+          All time covers the history this workspace holds, and nothing has been ingested yet for
+          the repositories visible to you.
+        </ColdStart>
+      </main>
+    );
+  }
+
+  // Floored to the granularity's bucket boundary, so a long series does not open on a partial
+  // bucket (design D2).
+  const period = floorToBucket(resolved, view.granularity);
   const coverage = {
     periodStart: period.start,
     coverageStart: status.coverageStart,
@@ -94,11 +119,19 @@ export default async function PersonalPage({
       <main>
         <h1>My work</h1>
         <PeriodSelector
-          days={days}
-          options={PERIOD_OPTIONS}
-          hrefFor={(option) => view.href({ days: option })}
+          selection={view.period}
+          label={periodLabel(view.period, period)}
+          hrefFor={(option) => view.href({ period: option })}
         />
         <CoverageNotice {...coverage} />
+        {view.period.kind === 'all' ? (
+          <HistoryDepthNotice
+            coverage={status.coverage}
+            repositoryIds={access.visibleRepositoryIds}
+            historySyncing={status.historySyncing}
+            historySyncHref={coverage.historySyncHref}
+          />
+        ) : null}
         <ColdStart title="No activity recorded for your account yet">
           Nothing in the selected repositories has been authored or reviewed by {session.user.login}{' '}
           within the history we hold. Your work will appear here once it is ingested.
@@ -120,7 +153,7 @@ export default async function PersonalPage({
   const [current, earlier, pullRequests, settings, coverageRecords, insights] = await Promise.all([
     teamMetrics(scope, filter),
     teamMetrics(scope, { ...filter, period: previousPeriod(period) }),
-    listPullRequests(scope, filter, { limit: 50 }),
+    listPullRequests(scope, filter, { pageSize: 50 }),
     loadMetricSettings(db(), workspaceId),
     listCoverage(db(), workspaceId, { repositoryIds: access.visibleRepositoryIds }),
     // Stored counts and configuration. Rendering this page triggers no generation (design D1).
@@ -163,11 +196,19 @@ export default async function PersonalPage({
       <h1>My work</h1>
       <p className="muted">Signed in as {session.user.login}</p>
       <PeriodSelector
-        days={days}
-        options={PERIOD_OPTIONS}
-        hrefFor={(option) => view.href({ days: option })}
+        selection={view.period}
+        label={periodLabel(view.period, period)}
+        hrefFor={(option) => view.href({ period: option })}
       />
       <CoverageNotice {...coverage} />
+      {view.period.kind === 'all' ? (
+        <HistoryDepthNotice
+          coverage={status.coverage}
+          repositoryIds={access.visibleRepositoryIds}
+          historySyncing={status.historySyncing}
+          historySyncHref={coverage.historySyncHref}
+        />
+      ) : null}
 
       <div className="cards">
         <Card
