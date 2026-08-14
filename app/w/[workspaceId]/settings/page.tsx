@@ -80,8 +80,12 @@ export default async function SettingsPage({
   // to an owner on a server-rendered page (design D10).
   const providerEndpoint = config.ai.baseUrl ?? 'the provider’s own endpoint';
   const slug = config.github.appSlug;
+  // An organization's installation is not reachable under /settings/installations — that path
+  // covers only the viewer's own account, and answers 404 for anything else.
   const configureUrl = installation
-    ? `https://github.com/settings/installations/${installation.githubInstallationId}`
+    ? installation.accountType === 'Organization'
+      ? `https://github.com/organizations/${installation.accountLogin}/settings/installations/${installation.githubInstallationId}`
+      : `https://github.com/settings/installations/${installation.githubInstallationId}`
     : slug
       ? `https://github.com/apps/${slug}/installations/new`
       : undefined;
